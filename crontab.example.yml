@@ -1,0 +1,30 @@
+# pipeagent 的 cronn 任务模板
+#
+# 用法：
+#   1) 复制成同目录的 crontab.yml（已 gitignore，每台机器一份）
+#   2) 让 cronn 读它：setx CRONN_CONFIG "<本文件所在目录>/crontab.yml"
+#   3) 保存后约 10 秒热加载，不用重启 cronn
+#
+# 分工：「什么时候跑」在本文��；「跑什么」在 config.yaml 的 types 里，两边靠类型名连接。
+# 两条必须项：巡检（产出任务）+ 消费守护（保证消费进程活着）。
+
+jobs:
+  # 必须①：定时巡检，产出下游任务
+  - name: "pipeagent 巡检"
+    spec: "*/5 * * * *"
+    command: 'cd "D:/bugBot/pipeagent" && pipeagent produce scan'
+
+  # 必须②：消费守护。cronn 没有 @reboot，用每分钟一次的幂等检查拉起常驻消费者。
+  # 已在跑就什么都不做；进程挂了最迟 1 分钟内被重新拉起。
+  - name: "pipeagent 消费守护"
+    spec: "@every 1m"
+    command: 'cd "D:/bugBot/pipeagent" && pipeagent ensure-consumer'
+
+  # 其它任务按需添加（不加就不会跑）：
+  # - name: "pipeagent 日报"
+  #   spec: "0 9 * * *"
+  #   command: 'cd "D:/bugBot/pipeagent" && pipeagent produce report'
+  #
+  # - name: "pipeagent 夜间审计"
+  #   spec: "0 3 * * *"
+  #   command: 'cd "D:/bugBot/pipeagent" && pipeagent produce nightly-audit'

@@ -27,6 +27,23 @@ export function consumerInfoPath(cfg: ResolvedConfig): string {
   return path.join(cfg.data, "consumer.json");
 }
 
+export function readConsumerInfo(cfg: ResolvedConfig): ConsumerInfo | null {
+  try {
+    const j = JSON.parse(fs.readFileSync(consumerInfoPath(cfg), "utf8")) as Partial<ConsumerInfo>;
+    if (j.pid && j.at) {
+      return { pid: Number(j.pid), at: String(j.at), pollSeconds: Math.max(1, Number(j.pollSeconds ?? 5)) };
+    }
+  } catch { /* 没在跑 */ }
+  return null;
+}
+
+/** 心跳是否足够新（默认 max(3×poll, 60s)） */
+export function isConsumerFresh(info: ConsumerInfo, now = new Date()): boolean {
+  const ageMs = now.getTime() - parseTime(info.at);
+  const maxAgeMs = Math.max(info.pollSeconds * 3, 60) * 1000;
+  return ageMs <= maxAgeMs;
+}
+
 export function isPidAlive(pid: number): boolean {
   if (!Number.isFinite(pid) || pid <= 0) return false;
   try {
@@ -218,13 +235,7 @@ export type DoctorOptions = { cronnApiTimeoutMs?: number };
 
 /** 采集事实 + 断言；不启动/不修改任何东西 */
 export async function runDoctor(cfg: ResolvedConfig, opts: DoctorOptions = {}): Promise<Check[]> {
-  let consumer: ConsumerInfo | null = null;
-  try {
-    const j = JSON.parse(fs.readFileSync(consumerInfoPath(cfg), "utf8")) as Partial<ConsumerInfo>;
-    if (j.pid && j.at) {
-      consumer = { pid: Number(j.pid), at: String(j.at), pollSeconds: Math.max(1, Number(j.pollSeconds ?? 5)) };
-    }
-  } catch { /* 没在跑 */ }
+  const consumer = readConsumerInfo(cfg);
 
   let cronnText: string | null = null;
   if (cfg.cronn.config) {

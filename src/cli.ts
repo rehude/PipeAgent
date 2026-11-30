@@ -3,8 +3,10 @@ import { Logger } from "./log.ts";
 import { Store, formatTime, type TaskRow } from "./store.ts";
 import { renderDedupe } from "./prompt.ts";
 import { runConsume } from "./consumer.ts";
-import { runDoctor, type Check } from "./doctor.ts";
+import { isConsumerFresh, isPidAlive, readConsumerInfo, runDoctor, type Check } from "./doctor.ts";
 import { interruptBySavedServer, readServerInfo } from "./runtime/opencode.ts";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 type Args = { pos: string[]; opts: Map<string, string[]> };
 
@@ -126,6 +128,7 @@ function help(): void {
       --json                输出任务对象
 
   consume                   常驻消费（--once 跑一轮；--type a,b 只消费指定类型；--concurrency N）
+  ensure-consumer           不在跑就拉起消费者（给 cronn 每分钟守护用，幂等）
   list                      看任务（--status --type --limit --queue --json）
   show <id>                 任务详情 + 事件流 + 下游任务
   retry <id>                手动重跑
@@ -215,6 +218,21 @@ async function main(): Promise<number> {
         types: typesRaw ? typesRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
         concurrency: concurrencyRaw ? Number(concurrencyRaw) : undefined,
       }, log);
+    }
+
+    case "ensure-consumer": {
+      const info = readConsumerInfo(cfg);
+      if (info && isPidAlive(info.pid) && isConsumerFresh(info)) {
+        console.log(`consumer 已在运行 pid=${info.pid}（心跳 ${info.at}）`);
+        return 0;
+      }
+      const cliFile = fileURLToPath(import.meta.url);
+      const args = ["--no-warnings", cliFile, "consume", "--config", cfg.configPath];
+      if (cfg.localPath) args.push("--local", cfg.localPath);
+      const child = spawn(process.execPath, args, { detached: true, stdio: "ignore", windowsHide: true });
+      child.unref();
+      console.log(`已拉起 consumer pid=${child.pid ?? "?"}`);
+      return 0;
     }
 
     case "list": {

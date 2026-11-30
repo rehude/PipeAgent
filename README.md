@@ -52,12 +52,13 @@ pipeagent show <任务 id>
 
 ---
 
-## 命令（10 条）
+## 命令（11 条）
 
 | 命令 | 作用 |
 |---|---|
 | `produce <type>` | 生产任务；`--payload k=v`、`--dedupe`、`--run-at "+30m"`、`--priority`、`--json` |
 | `consume` | 常驻消费；`--once` 跑一轮、`--type a,b`、`--concurrency N` |
+| `ensure-consumer` | 消费者不在跑就拉起（幂等；给 cronn 每分钟守护用） |
 | `list` | 看任务；`--status`、`--type`、`--queue`、`--json` |
 | `show <id>` | 详情 + 事件流 + 下游任务 |
 | `retry <id>` | 手动重跑（同键有未结束任务时会拒绝） |
@@ -110,27 +111,37 @@ types:
 
 ### 与 cronn 对接（调度层）
 
-**「什么时候跑」交给 cronn，「跑什么」留在 pipeagent**，两份配置通过任务类型名连接：
+**「什么时候跑」交给 cronn，「跑什么」留在 pipeagent**，两份配置通过任务类型名连接。
 
-```yaml
-# pipeagent config.yaml
-cronn:
-  config: ../cronn/crontab.yml   # 本机 cronn 的任务定义
-  api: http://127.0.0.1:18080    # 用来确认 job 是否启用（可选）
-required:                        # 必须存在的项
-  - consume                      # 消费者在跑
-  - produce scan                 # cronn 里有这条定时且启用
+本机文件就在项目里：`crontab.yml`（已 gitignore，每台机器一份）；模板是 [`crontab.example.yml`](crontab.example.yml)。
+cronn 用 `CRONN_CONFIG` 指向它，保存后约 10 秒热加载：
+
+```powershell
+setx CRONN_CONFIG "D:\bugBot\pipeagent\crontab.yml"
 ```
 
 ```yaml
-# crontab.yml（cronn，每台机器一份；保存后约 10 秒热加载）
+# crontab.yml 里最关键的两条（模板已给）
 jobs:
-  - name: "pipeagent 巡检"
+  - name: "pipeagent 巡检"          # 必须①：产出任务
     spec: "*/5 * * * *"
     command: 'cd "D:/bugBot/pipeagent" && pipeagent produce scan'
-  - name: "pipeagent 消费"
-    spec: "@reboot"
-    command: 'cd "D:/bugBot/pipeagent" && pipeagent consume'
+
+  - name: "pipeagent 消费守护"      # 必须②：cronn 没有 @reboot，用幂等检查拉起常驻消费者
+    spec: "@every 1m"
+    command: 'cd "D:/bugBot/pipeagent" && pipeagent ensure-consumer'
+```
+
+对应 pipeagent 侧：
+
+```yaml
+# config.yaml
+cronn:
+  config: ./crontab.yml          # 本机 cronn 的任务定义
+  api: http://127.0.0.1:18080    # 用来确认 job 是否启用（可选）
+required:                        # doctor 校验
+  - consume                      # 消费者心跳
+  - produce scan                 # cronn 里有这条定时且启用
 ```
 
 热更新分层（都不需要重启）：
