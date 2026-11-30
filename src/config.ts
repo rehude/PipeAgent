@@ -39,8 +39,17 @@ export type RuntimeConfig = {
   permissions: string;
 };
 
+export type CronnConfig = {
+  /** 本机 cronn 的任务定义（yml），用于 doctor 校验；空 = 不校验 */
+  config: string;
+  /** cronn 的 API 地址，用于查 job 启停状态；空 = 不查 */
+  api: string;
+};
+
 export type ResolvedConfig = {
   configPath: string;
+  /** 本机覆盖文件；空 = 未使用 */
+  localPath: string;
   rootDir: string;
   name: string;
   workspace: string;
@@ -48,6 +57,9 @@ export type ResolvedConfig = {
   engine: EngineConfig;
   types: Record<string, TypeConfig>;
   runtime: RuntimeConfig;
+  cronn: CronnConfig;
+  /** 必须存在的项：`consume` 或 `produce <type>` */
+  required: string[];
   log: { dir: string; keepDays: number };
   dbPath: string;
   logDir: string;
@@ -69,6 +81,12 @@ function expandPath(p: string): string {
   if (s === "~") s = os.homedir();
   if (s.startsWith("~/") || s.startsWith("~\\")) s = path.join(os.homedir(), s.slice(2));
   return path.resolve(s);
+}
+
+/** 相对路径按「配置文件所在目录」解析；~ 与 %VAR% 按绝对路径处理 */
+function resolveFrom(base: string, p: string): string {
+  if (p.startsWith("~") || /%[A-Za-z_][A-Za-z0-9_]*%/.test(p)) return expandPath(p);
+  return path.resolve(base, p);
 }
 
 export function findConfigPath(explicit?: string): string {
@@ -94,10 +112,46 @@ function str(v: unknown, fallback = ""): string {
   return typeof v === "string" ? v : fallback;
 }
 
-export function loadConfig(explicitPath?: string): ResolvedConfig {
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+/** 深合并：对象逐键合并，数组/标量直接覆盖（本机覆盖文件用） */
+export function deepMerge(base: unknown, over: unknown): unknown {
+  if (!isPlainObject(base) || !isPlainObject(over)) return over === undefined ? base : over;
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(over)) {
+    out[k] = k in out ? deepMerge(out[k], v) : v;
+  }
+  return out;
+}
+
+function readYamlFile(file: string): Record<string, unknown> {
+  const parsed = parseYaml(fs.readFileSync(file, "utf8")) ?? {};
+  if (!isPlainObject(parsed)) throw new Error(`配置文件顶层必须是对象：${file}`);
+  return parsed;
+}
+
+/** 本机覆盖文件：显式指定 > PIPEAGENT_LOCAL > 配置同目录的 config.local.yaml */
+export function resolveLocalPath(rootDir: string, explicit?: string): string {
+  const candidates = [
+    explicit,
+    process.env.PIPEAGENT_LOCAL,
+    path.join(rootDir, "config.local.yaml"),
+  ].filter((x): x is string => typeof x === "string" && x.length > 0);
+  for (const c of candidates) {
+    const abs = path.resolve(c);
+    if (fs.existsSync(abs)) return abs;
+  }
+  return "";
+}
+
+export function loadConfig(explicitPath?: string, explicitLocal?: string): ResolvedConfig {
   const configPath = findConfigPath(explicitPath);
   const rootDir = path.dirname(configPath);
-  const raw = (parseYaml(fs.readFileSync(configPath, "utf8")) ?? {}) as Record<string, unknown>;
+  const localPath = resolveLocalPath(rootDir, explicitLocal);
+  const baseRaw = readYamlFile(configPath);
+  const raw = (localPath ? deepMerge(baseRaw, readYamlFile(localPath)) : baseRaw) as Record<string, unknown>;
 
   const workspaceRaw = str(raw.workspace);
   const dataRaw = str(raw.data);
@@ -161,8 +215,24 @@ export function loadConfig(explicitPath?: string): ResolvedConfig {
   const logRaw = (raw.log ?? {}) as Record<string, unknown>;
   const logDir = str(logRaw.dir) ? expandPath(str(logRaw.dir)) : path.join(data, "logs");
 
+  const cronnRaw = (raw.cronn ?? {}) as Record<string, unknown>;
+  const cronnConfigRaw = str(cronnRaw.config);
+  const cronn: CronnConfig = {
+    config: cronnConfigRaw ? resolveFrom(rootDir, cronnConfigRaw) : "",
+    api: str(cronnRaw.api),
+  };
+
+  const requiredRaw = Array.isArray(raw.required) ? (raw.required as unknown[]) : [];
+  const required = requiredRaw.map((v) => String(v ?? "").trim()).filter(Boolean);
+  for (const item of required) {
+    if (item !== "consume" && !/^produce\s+\S+$/.test(item)) {
+      throw new Error(`required 只支持 "consume" 或 "produce <type>"，当前是：${item}`);
+    }
+  }
+
   return {
     configPath,
+    localPath,
     rootDir,
     name: str(raw.name, "pipeagent"),
     workspace,
@@ -170,6 +240,8 @@ export function loadConfig(explicitPath?: string): ResolvedConfig {
     engine,
     types,
     runtime,
+    cronn,
+    required,
     log: { dir: logDir, keepDays: Math.max(1, num(logRaw.keepDays, 14)) },
     dbPath: path.join(data, "pipeagent.db"),
     logDir,

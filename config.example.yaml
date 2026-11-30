@@ -49,6 +49,23 @@ runtime:
   model: deepseek/deepseek-flash
   permissions: ./opencode.json   # 支持 ${workspace} 占位符，启动时替换
 
+# 与 cronn 对接（doctor 用；不填则 doctor 只做本地检查）
+cronn:
+  config: ../cronn/crontab.yml   # 本机 cronn 的任务定义
+  api: http://127.0.0.1:18080    # 用于确认 job 是否启用（可选）
+
+# 必须存在的项：consume = 消费者在跑；produce <type> = cronn 里有这条定时且启用
+required:
+  - consume
+  - produce scan
+
 log:
   dir: ""                        # 空 = <data>/logs
   keepDays: 14
+
+# 本机差异写在同目录的 config.local.yaml（已 gitignore），按 key 深合并覆盖任意字段：
+#   engine:
+#     concurrency: 8
+#   types:
+#     analyze:
+#       model: deepseek/deepseek-chat

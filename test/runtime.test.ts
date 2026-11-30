@@ -61,6 +61,7 @@ async function fakeServer(): Promise<{ base: string; close: () => Promise<void> 
 function fakeCfg(root: string): ResolvedConfig {
   return {
     configPath: path.join(root, "config.yaml"),
+    localPath: "",
     rootDir: root,
     name: "test",
     workspace: root,
@@ -71,6 +72,8 @@ function fakeCfg(root: string): ResolvedConfig {
     },
     types: {},
     runtime: { kind: "opencode", port: 1, model: "deepseek/deepseek-flash", permissions: "opencode.json" },
+    cronn: { config: "", api: "" },
+    required: [],
     log: { dir: path.join(root, "logs"), keepDays: 1 },
     dbPath: path.join(root, "data", "pipeagent.db"),
     logDir: path.join(root, "logs"),

@@ -3,6 +3,7 @@ import { Logger } from "./log.ts";
 import { Store, formatTime, type TaskRow } from "./store.ts";
 import { renderDedupe } from "./prompt.ts";
 import { runConsume } from "./consumer.ts";
+import { runDoctor, type Check } from "./doctor.ts";
 import { interruptBySavedServer, readServerInfo } from "./runtime/opencode.ts";
 
 type Args = { pos: string[]; opts: Map<string, string[]> };
@@ -116,7 +117,7 @@ function printTask(task: TaskRow): void {
 function help(): void {
   console.log(`pipeagent — 统一任务调度
 
-用法：pipeagent <命令> [参数]   （全局：--config <file>）
+用法：pipeagent <命令> [参数]   （全局：--config <file>  --local <file>）
 
   produce <type>            生产任务（唯一写入口）
       --payload k=v         可多次；值按 JSON 解析
@@ -131,7 +132,10 @@ function help(): void {
   cancel <id>               取消（running 会先中断会话）
   open <id>                 打印打开该任务会话的命令
   types                     已注册的任务类型
-  config                    打印解析后的配置路径与目录
+  doctor                    体检：必选项 + 消费者存活 + cronn 里的定时是否存在/启用
+      --strict              有告警也返回非 0
+      --json
+  config                    打印解析后的配置路径与目录（含本机覆盖）
 
 示例：
   pipeagent produce scan
@@ -155,7 +159,7 @@ async function main(): Promise<number> {
 
   let cfg: ResolvedConfig;
   try {
-    cfg = loadConfig(opt(raw, "config"));
+    cfg = loadConfig(opt(raw, "config"), opt(raw, "local"));
   } catch (e) {
     console.error(e instanceof Error ? e.message : String(e));
     return 2;
@@ -343,8 +347,36 @@ async function main(): Promise<number> {
     }
 
     case "config": {
-      console.log(JSON.stringify({ configPath: cfg.configPath, workspace: cfg.workspace, data: cfg.data, dbPath: cfg.dbPath, logDir: cfg.logDir }, null, 2));
+      console.log(JSON.stringify({
+        configPath: cfg.configPath,
+        localPath: cfg.localPath || null,
+        workspace: cfg.workspace,
+        data: cfg.data,
+        dbPath: cfg.dbPath,
+        logDir: cfg.logDir,
+        cronn: cfg.cronn,
+        required: cfg.required,
+      }, null, 2));
       return 0;
+    }
+
+    case "doctor": {
+      const checks: Check[] = await runDoctor(cfg);
+      if (has(raw, "json")) {
+        console.log(JSON.stringify(checks, null, 2));
+      } else {
+        for (const c of checks) {
+          const tag = c.level === "ok" ? "[ok]  " : c.level === "warn" ? "[warn]" : "[FAIL]";
+          console.log(`${tag}  ${c.title}：${c.detail}`);
+          if (c.hint && c.level !== "ok") console.log(`         → ${c.hint}`);
+        }
+      }
+      const fails = checks.filter((c) => c.level === "fail").length;
+      const warns = checks.filter((c) => c.level === "warn").length;
+      const oks = checks.filter((c) => c.level === "ok").length;
+      if (!has(raw, "json")) console.log(`\n${checks.length} 项：ok=${oks} warn=${warns} fail=${fails}`);
+      if (fails > 0) return 1;
+      return has(raw, "strict") && warns > 0 ? 1 : 0;
     }
 
     default:

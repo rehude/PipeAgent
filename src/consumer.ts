@@ -1,10 +1,12 @@
 import os from "node:os";
+import fs from "node:fs";
 import { loadConfig, type ResolvedConfig } from "./config.ts";
 import { Logger } from "./log.ts";
-import { Store, type TaskRow } from "./store.ts";
+import { Store, nowIso, type TaskRow } from "./store.ts";
 import { OpenCodeRuntime } from "./runtime/opencode.ts";
 import { runProgram } from "./executors/program.ts";
 import { runAgent } from "./executors/agent.ts";
+import { consumerInfoPath } from "./doctor.ts";
 import type { ExecContext } from "./exec.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -116,10 +118,26 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
     }
   };
 
+  /** 心跳文件：doctor 用它判断消费者是否活着（不写库，避免和任务状态混在一起） */
+  const writePresence = (concurrency: number): void => {
+    try {
+      fs.mkdirSync(cfg.data, { recursive: true });
+      fs.writeFileSync(consumerInfoPath(cfg), JSON.stringify({
+        pid: process.pid,
+        at: nowIso(),
+        pollSeconds: cfg.engine.pollSeconds,
+        concurrency,
+        types: opts.types ?? [],
+        host: os.hostname(),
+      }), "utf8");
+    } catch { /* 写不进去不影响消费 */ }
+  };
+
   try {
     while (!stopping) {
       cfg = loadConfig(opts.configPath);
       const concurrency = Math.max(1, opts.concurrency ?? cfg.engine.concurrency);
+      writePresence(concurrency);
       reap();
 
       if (Date.now() - lastPrune > 3600_000) {
@@ -151,6 +169,11 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
     for (const t of ["SIGINT", "SIGTERM"] as const) process.removeListener(t, onSignal);
     const rt = runtime as OpenCodeRuntime | null;
     if (rt !== null && rt.owned) rt.detach();
+    try {
+      const p = consumerInfoPath(cfg);
+      const j = JSON.parse(fs.readFileSync(p, "utf8")) as { pid?: number };
+      if (Number(j.pid) === process.pid) fs.unlinkSync(p);
+    } catch { /* 没写过或已被删 */ }
     store.close();
   }
 }

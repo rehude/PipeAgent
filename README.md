@@ -52,7 +52,7 @@ pipeagent show <任务 id>
 
 ---
 
-## 命令（8 条）
+## 命令（10 条）
 
 | 命令 | 作用 |
 |---|---|
@@ -64,6 +64,8 @@ pipeagent show <任务 id>
 | `cancel <id>` | 取消；running 先中断会话 |
 | `open <id>` | 打印打开该任务会话的命令 |
 | `types` | 已注册类型 |
+| `doctor` | 体检：必选项 + 消费者存活 + cronn 里的定时是否存在/启用；`--strict`、`--json` |
+| `config` | 打印解析后的配置（含本机覆盖、cronn 对接、required） |
 
 ---
 
@@ -87,6 +89,60 @@ types:
 - `program`：入口文件默认导出函数，入参是 `payload`，可以调用 `produce` 产出下游任务。
 - `agent`：一条任务一个 opencode 会话，提示词模板支持 `{{task_id}}` `{{payload_json}}` 和 payload 任意字段。
 - `dedupe`：`{payload 字段}`、`{date}`、`{bucket5m}`。
+
+### 本机专属配置（config.local.yaml）
+
+公共配置入库，机器差异只写在同目录的 `config.local.yaml`（已 gitignore），按 key 深合并：
+
+```yaml
+# 只写和公共配置不同的字段
+engine:
+  concurrency: 8
+types:
+  analyze:
+    model: deepseek/deepseek-chat
+  nightly-audit:            # 本机额外注册的类型
+    executor: program
+    entry: ./jobs/audit.mjs
+```
+
+也可以用 `--local <file>` 或 `PIPEAGENT_LOCAL` 指定别处的覆盖文件。
+
+### 与 cronn 对接（调度层）
+
+**「什么时候跑」交给 cronn，「跑什么」留在 pipeagent**，两份配置通过任务类型名连接：
+
+```yaml
+# pipeagent config.yaml
+cronn:
+  config: ../cronn/crontab.yml   # 本机 cronn 的任务定义
+  api: http://127.0.0.1:18080    # 用来确认 job 是否启用（可选）
+required:                        # 必须存在的项
+  - consume                      # 消费者在跑
+  - produce scan                 # cronn 里有这条定时且启用
+```
+
+```yaml
+# crontab.yml（cronn，每台机器一份；保存后约 10 秒热加载）
+jobs:
+  - name: "pipeagent 巡检"
+    spec: "*/5 * * * *"
+    command: 'cd "D:/bugBot/pipeagent" && pipeagent produce scan'
+  - name: "pipeagent 消费"
+    spec: "@reboot"
+    command: 'cd "D:/bugBot/pipeagent" && pipeagent consume'
+```
+
+热更新分层（都不需要重启）：
+
+| 改什么 | 谁感知 | 生效 |
+|---|---|---|
+| crontab.yml 的 spec / 增删 job | cronn | ~10 秒 |
+| config.yaml / config.local.yaml 的 types、engine | pipeagent consume | 下一轮（pollSeconds） |
+| 提示词模板、jobs/*.mjs | pipeagent | 下一次执行 |
+| config.yaml 的 runtime.* | —— | 需重启 consume |
+
+`pipeagent doctor` 一次性核对：配置文件、目录、类型入口文件、消费者心跳、以及 `required` 里的每条定时在 cronn 中是否存在且启用。
 
 ---
 

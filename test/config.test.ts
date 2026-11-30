@@ -1,0 +1,87 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { deepMerge, loadConfig } from "../src/config.ts";
+
+function tmpRoot(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-cfg-"));
+}
+
+const BASE = `
+name: t
+workspace: WS
+data: DATA
+engine:
+  concurrency: 4
+  pollSeconds: 5
+types:
+  scan:
+    executor: program
+    entry: ./jobs/scan.mjs
+    timeoutSeconds: 60
+  analyze:
+    executor: agent
+    prompt: ./prompts/a.md
+    model: deepseek/a
+`;
+
+test("deepMerge：对象逐键合并，数组与标量直接覆盖", () => {
+  assert.deepEqual(
+    deepMerge({ a: { b: 1, c: 2 }, list: [1, 2] }, { a: { c: 3 }, list: [9] }),
+    { a: { b: 1, c: 3 }, list: [9] },
+  );
+  assert.deepEqual(deepMerge({ a: 1 }, { a: 2 }), { a: 2 });
+});
+
+test("本机覆盖：只写要改的字段，其余继承公共配置", () => {
+  const root = tmpRoot();
+  const ws = path.join(root, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const base = path.join(root, "config.yaml");
+  const local = path.join(root, "config.local.yaml");
+  const fill = (s: string): string => s.replace("WS", ws.replace(/\\/g, "/")).replace("DATA", path.join(root, "data").replace(/\\/g, "/"));
+
+  fs.writeFileSync(base, fill(BASE), "utf8");
+  fs.writeFileSync(local, `
+engine:
+  concurrency: 8
+types:
+  analyze:
+    model: deepseek/b
+  audit:
+    executor: program
+    entry: ./jobs/audit.mjs
+`, "utf8");
+
+  const cfg = loadConfig(base);
+  assert.equal(cfg.localPath, local);
+  assert.equal(cfg.engine.concurrency, 8, "引擎字段被覆盖");
+  assert.equal(cfg.engine.pollSeconds, 5, "未写字段继承");
+  assert.equal(cfg.types.analyze.model, "deepseek/b");
+  assert.equal(cfg.types.analyze.prompt, "./prompts/a.md", "类型内未写字段继承");
+  assert.equal(cfg.types.scan.timeoutSeconds, 60);
+  assert.equal(cfg.types.audit?.entry, "./jobs/audit.mjs", "本机新增类型");
+});
+
+test("没有 config.local.yaml 时行为不变", () => {
+  const root = tmpRoot();
+  const ws = path.join(root, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const base = path.join(root, "config.yaml");
+  fs.writeFileSync(base, BASE.replace("WS", ws.replace(/\\/g, "/")).replace("DATA", path.join(root, "data").replace(/\\/g, "/")), "utf8");
+  const cfg = loadConfig(base);
+  assert.equal(cfg.localPath, "");
+  assert.equal(cfg.engine.concurrency, 4);
+});
+
+test("required 只接受 consume / produce <type>", () => {
+  const root = tmpRoot();
+  const ws = path.join(root, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const base = path.join(root, "config.yaml");
+  fs.writeFileSync(base, (BASE + `required:\n  - "scan every 5m"\n`)
+    .replace("WS", ws.replace(/\\/g, "/")).replace("DATA", path.join(root, "data").replace(/\\/g, "/")), "utf8");
+  assert.throws(() => loadConfig(base), /required 只支持/);
+});
