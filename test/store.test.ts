@@ -6,8 +6,8 @@ import path from "node:path";
 import { Store } from "../src/store.ts";
 
 function tmpDb(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "taskpipe-store-"));
-  return path.join(dir, "taskpipe.db");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-store-"));
+  return path.join(dir, "pipeagent.db");
 }
 
 test("produce + dedupe：同键未结束只保留一条", () => {

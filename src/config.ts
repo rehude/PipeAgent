@@ -74,15 +74,15 @@ function expandPath(p: string): string {
 export function findConfigPath(explicit?: string): string {
   const candidates = [
     explicit,
-    process.env.TASKPIPE_CONFIG,
-    path.resolve("taskpipe.yaml"),
+    process.env.PIPEAGENT_CONFIG,
+    path.resolve("pipeagent.yaml"),
     path.resolve("config.yaml"),
   ].filter((x): x is string => typeof x === "string" && x.length > 0);
   for (const c of candidates) {
     const abs = path.resolve(c);
     if (fs.existsSync(abs)) return abs;
   }
-  throw new Error(`找不到配置文件：试过 ${candidates.join(" / ")}（可用 --config 或 TASKPIPE_CONFIG 指定）`);
+  throw new Error(`找不到配置文件：试过 ${candidates.join(" / ")}（可用 --config 或 PIPEAGENT_CONFIG 指定）`);
 }
 
 function num(v: unknown, fallback: number): number {
@@ -164,14 +164,14 @@ export function loadConfig(explicitPath?: string): ResolvedConfig {
   return {
     configPath,
     rootDir,
-    name: str(raw.name, "taskpipe"),
+    name: str(raw.name, "pipeagent"),
     workspace,
     data,
     engine,
     types,
     runtime,
     log: { dir: logDir, keepDays: Math.max(1, num(logRaw.keepDays, 14)) },
-    dbPath: path.join(data, "taskpipe.db"),
+    dbPath: path.join(data, "pipeagent.db"),
     logDir,
   };
 }

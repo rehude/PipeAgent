@@ -114,9 +114,9 @@ function printTask(task: TaskRow): void {
 }
 
 function help(): void {
-  console.log(`taskpipe — 统一任务调度
+  console.log(`pipeagent — 统一任务调度
 
-用法：taskpipe <命令> [参数]   （全局：--config <file>）
+用法：pipeagent <命令> [参数]   （全局：--config <file>）
 
   produce <type>            生产任务（唯一写入口）
       --payload k=v         可多次；值按 JSON 解析
@@ -134,10 +134,10 @@ function help(): void {
   config                    打印解析后的配置路径与目录
 
 示例：
-  taskpipe produce scan
-  taskpipe produce analyze --payload bug=1122334 --title "排一下 1122334"
-  taskpipe consume --once
-  taskpipe list --status failed`);
+  pipeagent produce scan
+  pipeagent produce analyze --payload bug=1122334 --title "排一下 1122334"
+  pipeagent consume --once
+  pipeagent list --status failed`);
 }
 
 function makeStore(cfg: ResolvedConfig): Store {
@@ -167,7 +167,7 @@ async function main(): Promise<number> {
   switch (cmd) {
     case "produce": {
       const typeName = raw.pos[1];
-      if (!typeName) { console.error("用法：taskpipe produce <type> [--payload k=v]"); return 2; }
+      if (!typeName) { console.error("用法：pipeagent produce <type> [--payload k=v]"); return 2; }
       let type: TypeConfig;
       try {
         type = typeOf(cfg, typeName);
@@ -245,7 +245,7 @@ async function main(): Promise<number> {
 
     case "show": {
       const id = raw.pos[1];
-      if (!id) { console.error("用法：taskpipe show <id>"); return 2; }
+      if (!id) { console.error("用法：pipeagent show <id>"); return 2; }
       const store = makeStore(cfg);
       try {
         const task = store.get(id);
@@ -272,7 +272,7 @@ async function main(): Promise<number> {
 
     case "retry": {
       const id = raw.pos[1];
-      if (!id) { console.error("用法：taskpipe retry <id>"); return 2; }
+      if (!id) { console.error("用法：pipeagent retry <id>"); return 2; }
       const store = makeStore(cfg);
       try {
         const r = store.retry(id);
@@ -286,7 +286,7 @@ async function main(): Promise<number> {
 
     case "cancel": {
       const id = raw.pos[1];
-      if (!id) { console.error("用法：taskpipe cancel <id>"); return 2; }
+      if (!id) { console.error("用法：pipeagent cancel <id>"); return 2; }
       const store = makeStore(cfg);
       try {
         const task = store.get(id);
@@ -305,7 +305,7 @@ async function main(): Promise<number> {
 
     case "open": {
       const id = raw.pos[1];
-      if (!id) { console.error("用法：taskpipe open <id>"); return 2; }
+      if (!id) { console.error("用法：pipeagent open <id>"); return 2; }
       const store = makeStore(cfg);
       try {
         const task = store.get(id);

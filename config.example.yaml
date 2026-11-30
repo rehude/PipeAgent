@@ -1,10 +1,10 @@
-name: taskpipe
+name: pipeagent
 
 # 工作区：产物与 agent 的工作目录（必填，必须已存在）
 workspace: D:/my-docs
 
 # 运行态：数据库 / 日志 / 锁（必填）
-data: ~/.taskpipe
+data: ~/.pipeagent
 
 # 引擎参数：全部有默认值，通常不用写
 engine:

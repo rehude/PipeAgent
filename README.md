@@ -1,4 +1,4 @@
-# taskpipe
+# pipeagent
 
 统一任务调度：**cron / agent / 程序** 用同一个入口产任务，由 **程序** 或 **agent** 消费。
 
@@ -18,37 +18,37 @@ consume  认领并执行任务（唯一循环）
 跨平台：同一条命令在 Windows（cmd / PowerShell）、macOS、Linux 上一致。
 
 ```powershell
-cd D:\bugBot\taskpipe
+cd D:\bugBot\pipeagent
 npm install
-npm link                # 只做一次：把 taskpipe 命令装进 PATH（等价的还有 npm i -g .）
+npm link                # 只做一次：把 pipeagent 命令装进 PATH（等价的还有 npm i -g .）
 
 # 1) 建一个工作区和配置
-mkdir D:\taskpipe-demo
+mkdir D:\pipeagent-demo
 copy config.example.yaml config.yaml
-# 改 config.yaml 里的 workspace: D:/taskpipe-demo
+# 改 config.yaml 里的 workspace: D:/pipeagent-demo
 
 # 2) 产一条任务
-taskpipe produce report
+pipeagent produce report
 
 # 3) 跑一轮消费
-taskpipe consume --once
+pipeagent consume --once
 
 # 4) 看结果
-taskpipe list
-taskpipe show <任务 id>
+pipeagent list
+pipeagent show <任务 id>
 ```
 
-不装到 PATH 也能用：`node bin/taskpipe.mjs <命令>`（任何平台）。
+不装到 PATH 也能用：`node bin/pipeagent.mjs <命令>`（任何平台）。
 
 真实使用：cron 只产任务，消费者常驻。
 
 ```
-*/5 * * * *  taskpipe produce scan
-0 9 * * *    taskpipe produce report
+*/5 * * * *  pipeagent produce scan
+0 9 * * *    pipeagent produce report
 ```
 
 > 仓库里没有任何 `.cmd` / `.sh` 启动脚本。Windows 的 `.cmd`/`.ps1` 是 `npm link` 生成的 shim，
-> macOS/Linux 是符号链接，都指向 `bin/taskpipe.mjs`。
+> macOS/Linux 是符号链接，都指向 `bin/pipeagent.mjs`。
 
 ---
 
@@ -101,7 +101,7 @@ types:
 ## 目录
 
 ```
-bin/taskpipe.mjs        跨平台入口（npm bin；Windows 的 shim 由 npm 生成）
+bin/pipeagent.mjs        跨平台入口（npm bin；Windows 的 shim 由 npm 生成）
 src/
   cli.ts              命令入口
   config.ts           配置分层与校验

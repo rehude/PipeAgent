@@ -1,5 +1,5 @@
 {
-  "name": "taskpipe",
+  "name": "pipeagent",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -8,13 +8,13 @@
     "node": ">=24"
   },
   "bin": {
-    "taskpipe": "bin/taskpipe.mjs"
+    "pipeagent": "bin/pipeagent.mjs"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --no-warnings --test test/*.test.ts",
-    "status": "node bin/taskpipe.mjs list --limit 20",
-    "once": "node bin/taskpipe.mjs consume --once"
+    "status": "node bin/pipeagent.mjs list --limit 20",
+    "once": "node bin/pipeagent.mjs consume --once"
   },
   "dependencies": {
     "yaml": "^2.9.1"

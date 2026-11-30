@@ -9,7 +9,7 @@ import { loadConfig } from "../src/config.ts";
 import { Store } from "../src/store.ts";
 
 function setup(): { root: string; configPath: string; workspace: string; data: string } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "taskpipe-e2e-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-e2e-"));
   const workspace = path.join(root, "workspace");
   const data = path.join(root, "data");
   fs.mkdirSync(workspace, { recursive: true });
@@ -40,7 +40,7 @@ export default async function analyze({ payload, workspace }) {
 
   const configPath = path.join(root, "config.yaml");
   fs.writeFileSync(configPath, `
-name: taskpipe-test
+name: pipeagent-test
 workspace: ${workspace.replace(/\\/g, "/")}
 data: ${data.replace(/\\/g, "/")}
 engine:
@@ -98,7 +98,7 @@ test("端到端：scan 产出下游 analyze，两轮消费跑完", async () => {
 });
 
 test("崩溃恢复：租约过期的 running 任务会被回收并重跑", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "taskpipe-e2e-recover-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-e2e-recover-"));
   const workspace = path.join(root, "workspace");
   const data = path.join(root, "data");
   fs.mkdirSync(workspace, { recursive: true });
@@ -133,7 +133,7 @@ types:
 });
 
 test("端到端：program 抛错 → failed，attempts 累加", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "taskpipe-e2e-err-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-e2e-err-"));
   const workspace = path.join(root, "workspace");
   const data = path.join(root, "data");
   fs.mkdirSync(workspace, { recursive: true });

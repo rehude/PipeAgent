@@ -35,7 +35,7 @@ export class Logger {
     const day = dayKey(now);
     if (day === this.currentDay) return;
     this.currentDay = day;
-    this.file = path.join(this.dir, `taskpipe-${day}.log`);
+    this.file = path.join(this.dir, `pipeagent-${day}.log`);
     this.cleanup(now);
   }
 
@@ -43,7 +43,7 @@ export class Logger {
     try {
       const cutoff = now.getTime() - this.keepDays * 86400_000;
       for (const name of fs.readdirSync(this.dir)) {
-        if (!name.startsWith("taskpipe-") || !name.endsWith(".log")) continue;
+        if (!name.startsWith("pipeagent-") || !name.endsWith(".log")) continue;
         const full = path.join(this.dir, name);
         if (fs.statSync(full).mtimeMs < cutoff) fs.unlinkSync(full);
       }

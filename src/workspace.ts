@@ -3,7 +3,7 @@ import path from "node:path";
 
 export type DirSnapshot = Map<string, { mtimeMs: number; size: number }>;
 
-const DEFAULT_IGNORE = [".git", "node_modules", ".taskpipe", "dist", "target", ".idea", ".vscode"];
+const DEFAULT_IGNORE = [".git", "node_modules", ".pipeagent", "dist", "target", ".idea", ".vscode"];
 
 /**
  * 轻量目录快照：只记相对路径 + mtime + size，用于「任务跑完产出了哪些文件」。

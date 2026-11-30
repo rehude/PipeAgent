@@ -72,13 +72,13 @@ function fakeCfg(root: string): ResolvedConfig {
     types: {},
     runtime: { kind: "opencode", port: 1, model: "deepseek/deepseek-flash", permissions: "opencode.json" },
     log: { dir: path.join(root, "logs"), keepDays: 1 },
-    dbPath: path.join(root, "data", "taskpipe.db"),
+    dbPath: path.join(root, "data", "pipeagent.db"),
     logDir: path.join(root, "logs"),
   };
 }
 
 test("waitForResult：等空闲且连续两次确认后才收尾，取最后一条正常回复", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "taskpipe-rt-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-rt-"));
   fs.writeFileSync(path.join(root, "opencode.json"), "{}", "utf8");
   const cfg = fakeCfg(root);
   fs.mkdirSync(cfg.logDir, { recursive: true });
@@ -102,7 +102,7 @@ test("waitForResult：等空闲且连续两次确认后才收尾，取最后一�
 });
 
 test("waitForResult：超时会中断并返回 timeout", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "taskpipe-rt2-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-rt2-"));
   fs.writeFileSync(path.join(root, "opencode.json"), "{}", "utf8");
   const cfg = fakeCfg(root);
   fs.mkdirSync(cfg.logDir, { recursive: true });
