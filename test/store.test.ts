@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Store } from "../src/store.ts";
+import { DatabaseSync } from "node:sqlite";
 
 function tmpDb(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-store-"));
@@ -85,6 +86,51 @@ test("按类型认领：--type 过滤不会认领到别的类型", () => {
   const rest = s.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 });
   assert.equal(rest?.id, a.task.id);
   s.close();
+});
+
+test("幂等 ever：已完成的任务也占键；换键可再产", () => {
+  const s = new Store(tmpDb());
+  const a = s.produce({ type: "analyze", payload: { id: "1" }, dedupeKey: "analyze:1:aaa", dedupeScope: "ever" });
+  assert.equal(a.deduped, false);
+
+  const pending = s.produce({ type: "analyze", payload: { id: "1" }, dedupeKey: "analyze:1:aaa", dedupeScope: "ever" });
+  assert.equal(pending.deduped, true);
+
+  const t = s.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 });
+  assert.ok(t);
+  s.complete(t.id, "w", { result: "ok", artifacts: [], sessionId: "" });
+
+  const afterDone = s.produce({ type: "analyze", payload: { id: "1" }, dedupeKey: "analyze:1:aaa", dedupeScope: "ever" });
+  assert.equal(afterDone.deduped, true, "已完成的任务仍占键");
+  assert.equal(afterDone.task.id, a.task.id);
+
+  const changed = s.produce({ type: "analyze", payload: { id: "1" }, dedupeKey: "analyze:1:bbb", dedupeScope: "ever" });
+  assert.equal(changed.deduped, false, "指纹变了是新键");
+  s.close();
+});
+
+test("迁移：v1 库（无 dedupe_ever）打开后补列并保留数据", () => {
+  const path = tmpDb();
+  const s = new Store(path);
+  const p = s.produce({ type: "job", payload: { n: 1 } });
+  s.close();
+
+  // 退回 v1 结构
+  const raw = new DatabaseSync(path);
+  raw.exec("DROP INDEX IF EXISTS uq_dedupe_ever");
+  raw.exec("ALTER TABLE tasks DROP COLUMN dedupe_ever");
+  raw.prepare("UPDATE meta SET value = '1' WHERE key = 'schema_version'").run();
+  raw.close();
+
+  const s2 = new Store(path);
+  assert.equal(s2.getMeta("schema_version"), "2");
+  assert.equal(s2.get(p.task.id)?.id, p.task.id, "数据保留");
+
+  const check = new DatabaseSync(path, { readOnly: true });
+  const cols = check.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>;
+  check.close();
+  assert.ok(cols.some((c) => c.name === "dedupe_ever"), "列已补上");
+  s2.close();
 });
 
 test("重试间隔：失败后在间隔内不可认领", () => {

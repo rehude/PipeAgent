@@ -33,7 +33,8 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
     runAt?: string;
     priority?: number;
   }): { id: string; deduped: boolean } => {
-    if (!cfg.types[input.type]) throw new Error(`produce 的任务类型未注册：${input.type}`);
+    const childType = cfg.types[input.type];
+    if (!childType) throw new Error(`produce 的任务类型未注册：${input.type}`);
     const p = input.payload ?? {};
     const key = input.dedupe ? renderDedupe(input.dedupe, p) : "";
     const r = store.produce({
@@ -41,9 +42,11 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
       payload: p,
       title: input.title,
       dedupeKey: key,
+      dedupeScope: childType.dedupeScope,
       runAt: input.runAt,
       priority: input.priority,
       parentId: task.id,
+      maxAttempts: childType.maxAttempts,
     });
     log.info(`  ${task.id} → 产出 ${r.task.id}（${input.type}${r.deduped ? "，重复已挡" : ""}）`);
     return { id: r.task.id, deduped: r.deduped };
@@ -55,6 +58,9 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
     title: task.title,
     workspace: cfg.workspace,
     data: cfg.data,
+    sources: cfg.sources,
+    firstRun: cfg.firstRun,
+    meta: { get: (k: string) => store.getMeta(k), set: (k: string, v: string) => store.setMeta(k, v) },
     produce,
     log: (msg: string) => log.info(`  ${task.id} ${msg}`),
   }));

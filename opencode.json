@@ -3,16 +3,23 @@
     { "action": "*", "resource": "*", "effect": "allow" },
 
     { "action": "edit", "resource": "*", "effect": "deny" },
-    { "action": "edit", "resource": "${workspace}/**", "effect": "allow" },
+    { "action": "edit", "resource": "${workspace}/docs/**", "effect": "allow" },
+    { "action": "edit", "resource": "${workspace}/tmp/**", "effect": "allow" },
 
     { "action": "shell", "resource": "*git*commit*", "effect": "deny" },
     { "action": "shell", "resource": "*git*push*", "effect": "deny" },
+    { "action": "shell", "resource": "*git*add *", "effect": "deny" },
     { "action": "shell", "resource": "*git*checkout*", "effect": "deny" },
     { "action": "shell", "resource": "*git*reset*", "effect": "deny" },
+    { "action": "shell", "resource": "*git*stash*", "effect": "deny" },
     { "action": "shell", "resource": "*git*clean*", "effect": "deny" },
+    { "action": "shell", "resource": "*git*merge*", "effect": "deny" },
+    { "action": "shell", "resource": "*git*rebase*", "effect": "deny" },
 
     { "action": "shell", "resource": "rm *", "effect": "deny" },
     { "action": "shell", "resource": "del *", "effect": "deny" },
+    { "action": "shell", "resource": "rmdir *", "effect": "deny" },
+    { "action": "shell", "resource": "move *", "effect": "deny" },
     { "action": "shell", "resource": "Remove-Item *", "effect": "deny" }
   ]
 }

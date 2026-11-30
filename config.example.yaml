@@ -17,23 +17,42 @@ engine:
   maxAttempts: 3
   eventKeepDays: 30
 
+# 数据源：一个 source 一条查询；某条失败不影响其它
+sources:
+  - id: mine
+    name: 我名下缺陷
+    workspaces: auto              # auto = 我参与的全部工作区
+    filter: { current_owner: 某某 }
+    mode: full                    # full = 每轮全量；delta = 按最后修改增量
+  # - id: group-todo
+  #   name: 组内待办
+  #   workspaces: [33124411]
+  #   filter: { custom_field_6: 中台六组, status: status_1 }
+  #   mode: full
+
+# 首跑策略：since = 只分析最近 N 天创建的；all = 全部；none = 只建基线不分析
+firstRun:
+  mode: since
+  sinceDays: 7
+
 # 任务类型：新增一种任务 = 加一段
 types:
-  # 定时巡检：程序执行，产出下游任务
+  # 定时巡检：程序执行，产出下游 analyze
   scan:
     executor: program
     entry: ./jobs/scan.mjs
     timeoutSeconds: 300
     dedupe: "scan:{bucket5m}"
 
-  # 一条缺陷 = 一个会话
+  # 一条缺陷 = 一个会话；dedupeScope: ever = 同指纹分析过就不再重复
   analyze:
     executor: agent
     prompt: ./prompts/analyze.md
     model: deepseek/deepseek-flash
     timeoutSeconds: 1800
     maxAttempts: 2
-    dedupe: "analyze:{bug}"
+    dedupe: "analyze:{id}:{fingerprint}"
+    dedupeScope: ever
 
   # 每天出报表：程序执行
   report:

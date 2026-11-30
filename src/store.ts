@@ -11,6 +11,7 @@ export type TaskRow = {
   payload: string;
   title: string;
   dedupe_key: string;
+  dedupe_ever: number;
   run_at: string;
   priority: number;
   status: TaskStatus;
@@ -36,6 +37,8 @@ export type ProduceInput = {
   payload: Record<string, unknown>;
   title?: string;
   dedupeKey?: string;
+  /** active = 仅未结束任务占键；ever = 已完成的任务也占键 */
+  dedupeScope?: "active" | "ever";
   runAt?: string;
   priority?: number;
   parentId?: string;
@@ -66,7 +69,7 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tasks (
@@ -75,6 +78,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   payload       TEXT NOT NULL DEFAULT '{}',
   title         TEXT NOT NULL DEFAULT '',
   dedupe_key    TEXT NOT NULL DEFAULT '',
+  dedupe_ever   INTEGER NOT NULL DEFAULT 0,
   run_at        TEXT NOT NULL,
   priority      INTEGER NOT NULL DEFAULT 0,
   status        TEXT NOT NULL DEFAULT 'pending',
@@ -97,7 +101,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_dedupe
   ON tasks(type, dedupe_key) WHERE dedupe_key <> '' AND status IN ('pending','running');
 CREATE INDEX IF NOT EXISTS idx_type_status ON tasks(type, status);
 CREATE INDEX IF NOT EXISTS idx_parent ON tasks(parent_id);
-
 CREATE TABLE IF NOT EXISTS task_events (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id TEXT NOT NULL,
@@ -154,8 +157,21 @@ export class Store {
     if (cur > SCHEMA_VERSION) {
       throw new Error(`数据库版本 ${cur} 高于当前程序支持的 ${SCHEMA_VERSION}：${this.dbPath}`);
     }
-    if (cur === 0) {
-      this.db.prepare("INSERT INTO meta(key, value) VALUES('schema_version', ?)").run(String(SCHEMA_VERSION));
+    if (cur < 2) {
+      // v1 库没有 dedupe_ever（新库建表时已包含），补列并建「已完成也占键」的唯一索引
+      try {
+        this.db.exec("ALTER TABLE tasks ADD COLUMN dedupe_ever INTEGER NOT NULL DEFAULT 0");
+      } catch { /* 列已存在 */ }
+      this.db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_dedupe_ever
+          ON tasks(type, dedupe_key)
+          WHERE dedupe_ever = 1 AND dedupe_key <> '' AND status IN ('pending','running','done')
+      `);
+    }
+    if (cur !== SCHEMA_VERSION) {
+      this.db.prepare(
+        "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      ).run(String(SCHEMA_VERSION));
     }
   }
 
@@ -195,13 +211,21 @@ export class Store {
 
   // ---- produce ------------------------------------------------------------
 
+  private findDedupe(type: string, key: string, scope: "active" | "ever"): TaskRow | undefined {
+    const cond = scope === "ever"
+      ? "status IN ('pending','running','done')"
+      : "status IN ('pending','running')";
+    return this.db.prepare(
+      `SELECT * FROM tasks WHERE type = ? AND dedupe_key = ? AND ${cond} ORDER BY created_at DESC LIMIT 1`,
+    ).get(type, key) as TaskRow | undefined;
+  }
+
   produce(input: ProduceInput): ProduceResult {
     const at = nowIso();
     const key = input.dedupeKey ?? "";
+    const scope = input.dedupeScope ?? "active";
     if (key) {
-      const exist = this.db.prepare(
-        "SELECT * FROM tasks WHERE type = ? AND dedupe_key = ? AND status IN ('pending','running') LIMIT 1",
-      ).get(input.type, key) as TaskRow | undefined;
+      const exist = this.findDedupe(input.type, key, scope);
       if (exist) {
         this.addEvent(exist.id, "deduped", `重复生产被挡：${key}`);
         return { task: exist, deduped: true };
@@ -212,12 +236,12 @@ export class Store {
       const id = newTaskId();
       try {
         this.db.prepare(`
-          INSERT INTO tasks (id, type, payload, title, dedupe_key, run_at, priority, status,
+          INSERT INTO tasks (id, type, payload, title, dedupe_key, dedupe_ever, run_at, priority, status,
                              attempts, max_attempts, parent_id, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
         `).run(
           id, input.type, JSON.stringify(input.payload ?? {}), input.title ?? "", key,
-          input.runAt ?? at, input.priority ?? 0, input.maxAttempts ?? 3,
+          scope === "ever" ? 1 : 0, input.runAt ?? at, input.priority ?? 0, input.maxAttempts ?? 3,
           input.parentId ?? "", at, at,
         );
         this.addEvent(id, "produced", `${input.type}${key ? ` key=${key}` : ""}`);
@@ -226,9 +250,7 @@ export class Store {
         // 唯一索引竞争：另一个进程刚好插入同键任务，读它返回
         const msg = e instanceof Error ? e.message : String(e);
         if (/UNIQUE|constraint/i.test(msg) && key) {
-          const exist = this.db.prepare(
-            "SELECT * FROM tasks WHERE type = ? AND dedupe_key = ? AND status IN ('pending','running') LIMIT 1",
-          ).get(input.type, key) as TaskRow | undefined;
+          const exist = this.findDedupe(input.type, key, scope);
           if (exist) return { task: exist, deduped: true };
         }
         if (/UNIQUE/i.test(msg) && /tasks\.id/i.test(msg) && attempt < 4) continue;

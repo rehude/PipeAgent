@@ -5,6 +5,20 @@ import { parse as parseYaml } from "yaml";
 
 export type ExecutorKind = "program" | "agent";
 
+export type DedupeScope = "active" | "ever";
+
+export type SourceMode = "full" | "delta";
+
+export type SourceConfig = {
+  id: string;
+  name: string;
+  workspaces: "auto" | number[];
+  filter: Record<string, string>;
+  mode: SourceMode;
+  overlapMinutes: number;
+  enabled: boolean;
+};
+
 export type TypeConfig = {
   executor: ExecutorKind;
   /** program 执行器：入口文件（相对配置文件所在目录） */
@@ -17,6 +31,8 @@ export type TypeConfig = {
   maxAttempts: number;
   /** 幂等键模板，支持 {payload 字段} / {date} / {bucket5m} */
   dedupe: string;
+  /** active = 仅未结束任务占键；ever = 已完成的任务也占键（同输入不重复分析） */
+  dedupeScope: DedupeScope;
   enabled: boolean;
 };
 
@@ -56,6 +72,10 @@ export type ResolvedConfig = {
   data: string;
   engine: EngineConfig;
   types: Record<string, TypeConfig>;
+  /** 数据源（TAPD 巡检用） */
+  sources: SourceConfig[];
+  /** 首跑策略：since = 最近 N 天创建的才分析；all = 全部；none = 只建基线不动 */
+  firstRun: { mode: "since" | "all" | "none"; sinceDays: number };
   runtime: RuntimeConfig;
   cronn: CronnConfig;
   /** 必须存在的项：`consume` 或 `produce <type>` */
@@ -146,8 +166,70 @@ export function resolveLocalPath(rootDir: string, explicit?: string): string {
   return "";
 }
 
-export function loadConfig(explicitPath?: string, explicitLocal?: string): ResolvedConfig {
-  const configPath = findConfigPath(explicitPath);
+function parseDedupeScope(v: unknown, typeName: string): DedupeScope {
+  const scope = typeof v === "string" ? v : "active";
+  if (scope !== "active" && scope !== "ever") {
+    throw new Error(`types.${typeName}.dedupeScope 只能是 active 或 ever，当前是：${scope}`);
+  }
+  return scope;
+}
+
+function parseSources(v: unknown): SourceConfig[] {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) throw new Error("sources 必须是数组");
+  const out: SourceConfig[] = [];
+  const seen = new Set<string>();
+  for (const item of v) {
+    const s = (item ?? {}) as Record<string, unknown>;
+    const id = str(s.id).trim();
+    if (!id) throw new Error("source 缺少 id");
+    if (seen.has(id)) throw new Error(`source id 重复：${id}`);
+    seen.add(id);
+
+    const mode = str(s.mode, "full");
+    if (mode !== "full" && mode !== "delta") throw new Error(`source ${id} 的 mode 只能是 full 或 delta`);
+
+    const wsRaw = s.workspaces;
+    let workspaces: "auto" | number[];
+    if (wsRaw === "auto") {
+      workspaces = "auto";
+    } else if (Array.isArray(wsRaw)) {
+      workspaces = wsRaw.map((x) => Number(x)).filter((n) => Number.isFinite(n));
+      if (workspaces.length === 0) throw new Error(`source ${id} 的 workspaces 为空`);
+    } else {
+      throw new Error(`source ${id} 的 workspaces 只能是 "auto" 或数字数组`);
+    }
+
+    const filterRaw = (s.filter ?? {}) as Record<string, unknown>;
+    const filter: Record<string, string> = {};
+    for (const [k, val] of Object.entries(filterRaw)) {
+      if (typeof val !== "string") throw new Error(`source ${id} 的 filter.${k} 必须是字符串`);
+      filter[k] = val;
+    }
+
+    out.push({
+      id,
+      name: str(s.name, id),
+      workspaces,
+      filter,
+      mode,
+      overlapMinutes: Math.max(0, num(s.overlapMinutes, 30)),
+      enabled: s.enabled !== false,
+    });
+  }
+  return out;
+}
+
+function parseFirstRun(v: unknown): { mode: "since" | "all" | "none"; sinceDays: number } {
+  const raw = (v ?? {}) as Record<string, unknown>;
+  const mode = str(raw.mode, "since");
+  if (mode !== "since" && mode !== "all" && mode !== "none") {
+    throw new Error(`firstRun.mode 只能是 since / all / none，当前是：${mode}`);
+  }
+  return { mode, sinceDays: Math.max(1, num(raw.sinceDays, 7)) };
+}
+
+export function loadConfig(explicitPath?: string, explicitLocal?: string): ResolvedConfig {  const configPath = findConfigPath(explicitPath);
   const rootDir = path.dirname(configPath);
   const localPath = resolveLocalPath(rootDir, explicitLocal);
   const baseRaw = readYamlFile(configPath);
@@ -200,6 +282,7 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
       timeoutSeconds: Math.max(1, num(t.timeoutSeconds, 900)),
       maxAttempts: Math.max(1, num(t.maxAttempts, engine.maxAttempts)),
       dedupe: str(t.dedupe),
+      dedupeScope: parseDedupeScope(t.dedupeScope, name),
       enabled: t.enabled !== false,
     };
     if (type.executor === "program" && !type.entry) {
@@ -211,6 +294,9 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     types[name] = type;
   }
   if (Object.keys(types).length === 0) throw new Error(`配置里 types 不能为空：${configPath}`);
+
+  const sources = parseSources(raw.sources);
+  const firstRun = parseFirstRun(raw.firstRun);
 
   const logRaw = (raw.log ?? {}) as Record<string, unknown>;
   const logDir = str(logRaw.dir) ? expandPath(str(logRaw.dir)) : path.join(data, "logs");
@@ -239,6 +325,8 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     data,
     engine,
     types,
+    sources,
+    firstRun,
     runtime,
     cronn,
     required,

@@ -209,42 +209,80 @@ export class OpenCodeRuntime {
   }
 
   async ensure(): Promise<void> {
+    if (this.ensuring) return this.ensuring;
+    this.ensuring = this.doEnsure().finally(() => { this.ensuring = null; });
+    return this.ensuring;
+  }
+
+  private ensuring: Promise<void> | null = null;
+
+  /** 跨进程启动锁：多个消费者同时 ensure 时只让一个真正拉 serve */
+  private async withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const file = path.join(this.cfg.data, "opencode-serve.lock");
+    fs.mkdirSync(this.cfg.data, { recursive: true });
+    for (let i = 0; i < 60; i++) {
+      try {
+        const fd = fs.openSync(file, "wx");
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+        fs.closeSync(fd);
+        try {
+          return await fn();
+        } finally {
+          try { fs.unlinkSync(file); } catch { /* ignore */ }
+        }
+      } catch {
+        // 锁被占用：超过 60 秒当作残留
+        try {
+          const st = fs.statSync(file);
+          if (Date.now() - st.mtimeMs > 60_000) { fs.unlinkSync(file); continue; }
+        } catch { /* ignore */ }
+        await sleep(500);
+      }
+    }
+    throw new Error("opencode serve 启动锁 30s 内没拿到（另一个进程卡在启动？）");
+  }
+
+  private async doEnsure(): Promise<void> {
     if (this.base && await this.health(this.basePort(), this.basePassword())) return;
     if (await this.tryReuse()) return;
 
-    fs.mkdirSync(path.dirname(this.serveLog), { recursive: true });
-    this.rotateServeLog();
+    await this.withLock(async () => {
+      if (await this.tryReuse()) return;
 
-    let port = this.cfg.runtime.port;
-    let free = false;
-    for (let i = 0; i < 20; i++) {
-      if (await this.portFree(port + i)) { port = port + i; free = true; break; }
-    }
-    if (!free) throw new Error(`端口 ${this.cfg.runtime.port}~${this.cfg.runtime.port + 19} 都被占用`);
+      fs.mkdirSync(path.dirname(this.serveLog), { recursive: true });
+      this.rotateServeLog();
 
-    const marker = `=== ${new Date().toISOString()} run=${randomUUID()} port=${port} ===`;
-    fs.appendFileSync(this.serveLog, `\n${marker}\n`, "utf8");
-    const fd = fs.openSync(this.serveLog, "a");
+      let port = this.cfg.runtime.port;
+      let free = false;
+      for (let i = 0; i < 20; i++) {
+        if (await this.portFree(port + i)) { port = port + i; free = true; break; }
+      }
+      if (!free) throw new Error(`端口 ${this.cfg.runtime.port}~${this.cfg.runtime.port + 19} 都被占用`);
 
-    this.log.info(`启动 opencode serve：port=${port}`);
-    const exe = resolveOpencodeExe();
-    const child = spawn(exe, ["serve", "--hostname", "127.0.0.1", `--port=${port}`], {
-      cwd: this.cfg.workspace,
-      env: this.builtEnv(),
-      detached: true,
-      windowsHide: true,
-      stdio: ["ignore", fd, fd],
+      const marker = `=== ${new Date().toISOString()} run=${randomUUID()} port=${port} ===`;
+      fs.appendFileSync(this.serveLog, `\n${marker}\n`, "utf8");
+      const fd = fs.openSync(this.serveLog, "a");
+
+      this.log.info(`启动 opencode serve：port=${port}`);
+      const exe = resolveOpencodeExe();
+      const child = spawn(exe, ["serve", "--hostname", "127.0.0.1", `--port=${port}`], {
+        cwd: this.cfg.workspace,
+        env: this.builtEnv(),
+        detached: true,
+        windowsHide: true,
+        stdio: ["ignore", fd, fd],
+      });
+      fs.closeSync(fd);
+      this.child = child;
+      this.startedHere = true;
+      child.once("exit", (code) => this.log.warn(`opencode serve 退出（code=${code}）`));
+
+      const password = await this.waitPasswordFromFile(marker);
+      this.base = `http://127.0.0.1:${port}`;
+      this.auth = basic(password);
+      this.save(port, password);
+      this.log.info(`opencode 服务就绪：${this.base}`);
     });
-    fs.closeSync(fd);
-    this.child = child;
-    this.startedHere = true;
-    child.once("exit", (code) => this.log.warn(`opencode serve 退出（code=${code}）`));
-
-    const password = await this.waitPasswordFromFile(marker);
-    this.base = `http://127.0.0.1:${port}`;
-    this.auth = basic(password);
-    this.save(port, password);
-    this.log.info(`opencode 服务就绪：${this.base}`);
   }
 
   private basePort(): number {
@@ -264,8 +302,9 @@ export class OpenCodeRuntime {
       const at = text.lastIndexOf(marker);
       const chunk = at >= 0 ? text.slice(at) : text;
       const matches = [...chunk.matchAll(/password\s+(\S+)/g)];
-      const last = matches[matches.length - 1]?.[1];
-      if (last) return last;
+      // 并发启动时日志里可能已经追加了别的实例，取本 marker 后的第一个才是自己的
+      const first = matches[0]?.[1];
+      if (first) return first;
     }
     throw new Error(`opencode serve 60s 内没有输出密码，检查 ${this.serveLog}`);
   }

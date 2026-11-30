@@ -84,12 +84,34 @@ types:
     model: deepseek/deepseek-flash
     timeoutSeconds: 1800
     maxAttempts: 2
-    dedupe: "analyze:{bug}"
+    dedupe: "analyze:{id}:{fingerprint}"
+    dedupeScope: ever        # active（默认）= 未结束才占键；ever = 已完成也占键
 ```
 
 - `program`：入口文件默认导出函数，入参是 `payload`，可以调用 `produce` 产出下游任务。
 - `agent`：一条任务一个 opencode 会话，提示词模板支持 `{{task_id}}` `{{payload_json}}` 和 payload 任意字段。
 - `dedupe`：`{payload 字段}`、`{date}`、`{bucket5m}`。
+- `dedupeScope: ever`：同样的输入分析过一次就不再产任务（靠指纹区分「同一条缺陷改了」和「没变」）。
+
+### TAPD 巡检（sources / firstRun）
+
+`jobs/scan.mjs` 是内置的 TAPD 巡检：按 `sources` 拉缺陷，按内容指纹产 `analyze` 任务。
+
+```yaml
+sources:
+  - id: mine
+    workspaces: auto               # auto = 我参与的全部工作区；也可写 [33124411]
+    filter: { current_owner: 某某 } # 原样透传给 TAPD
+    mode: full                     # full = 每轮全量；delta = 按最后修改增量
+firstRun:
+  mode: all                        # all = 现有全部；since = 最近 N 天；none = 只建基线
+  sinceDays: 7
+```
+
+- token：`TAPD_ACCESS_TOKEN` 或 `~/.tapd.json` 的 `access_token`。
+- 指纹 = id + 工作区 + 标题 + 状态 + 处理人 + 最后修改；任一变化就是新指纹 → 新任务。
+- 水位（`watermark:<source>`）与首跑标记存在数据库 `meta` 里。
+
 
 ### 本机专属配置（config.local.yaml）
 

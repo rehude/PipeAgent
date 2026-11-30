@@ -71,6 +71,8 @@ function fakeCfg(root: string): ResolvedConfig {
       retryGapMinutes: 0, leaseRecoverySeconds: 0, maxAttempts: 3, eventKeepDays: 7,
     },
     types: {},
+    sources: [],
+    firstRun: { mode: "since", sinceDays: 7 },
     runtime: { kind: "opencode", port: 1, model: "deepseek/deepseek-flash", permissions: "opencode.json" },
     cronn: { config: "", api: "" },
     required: [],

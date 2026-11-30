@@ -1,4 +1,4 @@
-import type { ResolvedConfig } from "./config.ts";
+import type { ResolvedConfig, SourceConfig } from "./config.ts";
 import type { Logger } from "./log.ts";
 import type { Store, TaskRow } from "./store.ts";
 import type { OpenCodeRuntime } from "./runtime/opencode.ts";
@@ -52,6 +52,9 @@ export type ProgramFn = (ctx: {
   title: string;
   workspace: string;
   data: string;
+  sources: SourceConfig[];
+  firstRun: { mode: "since" | "all" | "none"; sinceDays: number };
+  meta: { get: (key: string) => string; set: (key: string, value: string) => void };
   produce: (input: {
     type: string;
     payload?: Record<string, unknown>;
