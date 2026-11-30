@@ -57,6 +57,7 @@ types:
     executor: program
     entry: ./jobs/analyze.mjs
     timeoutSeconds: 30
+    requireArtifacts: true
 `, "utf8");
 
   return { root, configPath, workspace, data };
@@ -129,6 +130,39 @@ types:
   const row = after.get(t.task.id);
   assert.equal(row?.status, "done");
   assert.equal(row?.attempts, 2);
+  after.close();
+});
+
+test("requireArtifacts：没写文件就判失败", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "taskpipe-e2e-noart-"));
+  const workspace = path.join(root, "workspace");
+  const data = path.join(root, "data");
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(path.join(root, "jobs"), { recursive: true });
+  fs.writeFileSync(path.join(root, "jobs", "noop.mjs"),
+    `export default async function noop() { return { result: "什么都没写" }; }\n`, "utf8");
+  const configPath = path.join(root, "config.yaml");
+  fs.writeFileSync(configPath, `
+name: t
+workspace: ${workspace.replace(/\\/g, "/")}
+data: ${data.replace(/\\/g, "/")}
+engine: { pollSeconds: 1, retryGapMinutes: 0, maxAttempts: 3 }
+types:
+  noop: { executor: program, entry: ./jobs/noop.mjs, timeoutSeconds: 10, requireArtifacts: true }
+`, "utf8");
+
+  const cfg = loadConfig(configPath);
+  const log = new Logger(path.join(data, "logs"), { quiet: true });
+  const producer = new Store(cfg.dbPath);
+  const t = producer.produce({ type: "noop", payload: {} });
+  producer.close();
+
+  await runConsume({ configPath, once: true }, log);
+
+  const after = new Store(cfg.dbPath);
+  const row = after.get(t.task.id);
+  assert.equal(row?.status, "failed");
+  assert.match(row?.error ?? "", /没有产生任何产物/);
   after.close();
 });
 

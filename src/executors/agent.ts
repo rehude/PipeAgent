@@ -40,9 +40,7 @@ export async function runAgent(ctx: ExecContext): Promise<ExecOutcome> {
   out.result = clip(result.text);
 
   if (result.status === "timeout") {
-    out.retryable = false;
-    out.result = out.result || `会话超时（>${Math.round(type.timeoutSeconds / 60)} 分钟），已中断`;
-    return out;
+    throw new Error(`会话超时（>${Math.round(type.timeoutSeconds / 60)} 分钟），已中断`);
   }
 
   const after = snapshotDir(cfg.workspace);

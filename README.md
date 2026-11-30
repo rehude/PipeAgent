@@ -92,6 +92,7 @@ types:
 - `agent`：一条任务一个 opencode 会话，提示词模板支持 `{{task_id}}` `{{payload_json}}` 和 payload 任意字段。
 - `dedupe`：`{payload 字段}`、`{date}`、`{bucket5m}`。
 - `dedupeScope: ever`：同样的输入分析过一次就不再产任务（靠指纹区分「同一条缺陷改了」和「没变」）。
+- `requireArtifacts: true`：必须产出文件（agent 按工作区前后差异判定，program 按返回值），否则判失败并重试（默认 false）。
 
 ### TAPD 巡检（sources / firstRun）
 

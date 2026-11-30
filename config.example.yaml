@@ -53,6 +53,7 @@ types:
     maxAttempts: 2
     dedupe: "analyze:{id}:{fingerprint}"
     dedupeScope: ever
+    requireArtifacts: true       # 没有新增/修改文件就判失败
 
   # 每天出报表：程序执行
   report:

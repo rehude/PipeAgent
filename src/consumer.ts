@@ -91,6 +91,9 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
         log.warn(`${task.id} 限流，退回队列（不计 attempts）`);
         return;
       }
+      if (type?.requireArtifacts && outcome.artifacts.length === 0) {
+        throw new Error(`没有产生任何产物（types.${task.type}.requireArtifacts=true）`);
+      }
       const ok = store.complete(task.id, task.worker, {
         result: outcome.result,
         artifacts: outcome.artifacts,

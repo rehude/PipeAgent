@@ -33,6 +33,8 @@ export type TypeConfig = {
   dedupe: string;
   /** active = 仅未结束任务占键；ever = 已完成的任务也占键（同输入不重复分析） */
   dedupeScope: DedupeScope;
+  /** 必须产生文件：执行完工作区没有任何新增/修改文件就判失败 */
+  requireArtifacts: boolean;
   enabled: boolean;
 };
 
@@ -291,6 +293,7 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
       maxAttempts: Math.max(1, num(t.maxAttempts, engine.maxAttempts)),
       dedupe: str(t.dedupe),
       dedupeScope: parseDedupeScope(t.dedupeScope, name),
+      requireArtifacts: t.requireArtifacts === true,
       enabled: t.enabled !== false,
     };
     if (type.executor === "program" && !type.entry) {
