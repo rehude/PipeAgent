@@ -1,0 +1,132 @@
+# taskpipe
+
+统一任务调度：**cron / agent / 程序** 用同一个入口产任务，由 **程序** 或 **agent** 消费。
+
+只有两个动词：
+
+```text
+produce  产一条任务（唯一写入口）
+consume  认领并执行任务（唯一循环）
+```
+
+面板、审计、成本、提交、通知策略都不在核心内。任务类型决定谁来执行，生产者不需要知道。
+
+---
+
+## 快速开始
+
+跨平台：同一条命令在 Windows（cmd / PowerShell）、macOS、Linux 上一致。
+
+```powershell
+cd D:\bugBot\taskpipe
+npm install
+npm link                # 只做一次：把 taskpipe 命令装进 PATH（等价的还有 npm i -g .）
+
+# 1) 建一个工作区和配置
+mkdir D:\taskpipe-demo
+copy config.example.yaml config.yaml
+# 改 config.yaml 里的 workspace: D:/taskpipe-demo
+
+# 2) 产一条任务
+taskpipe produce report
+
+# 3) 跑一轮消费
+taskpipe consume --once
+
+# 4) 看结果
+taskpipe list
+taskpipe show <任务 id>
+```
+
+不装到 PATH 也能用：`node bin/taskpipe.mjs <命令>`（任何平台）。
+
+真实使用：cron 只产任务，消费者常驻。
+
+```
+*/5 * * * *  taskpipe produce scan
+0 9 * * *    taskpipe produce report
+```
+
+> 仓库里没有任何 `.cmd` / `.sh` 启动脚本。Windows 的 `.cmd`/`.ps1` 是 `npm link` 生成的 shim，
+> macOS/Linux 是符号链接，都指向 `bin/taskpipe.mjs`。
+
+---
+
+## 命令（8 条）
+
+| 命令 | 作用 |
+|---|---|
+| `produce <type>` | 生产任务；`--payload k=v`、`--dedupe`、`--run-at "+30m"`、`--priority`、`--json` |
+| `consume` | 常驻消费；`--once` 跑一轮、`--type a,b`、`--concurrency N` |
+| `list` | 看任务；`--status`、`--type`、`--queue`、`--json` |
+| `show <id>` | 详情 + 事件流 + 下游任务 |
+| `retry <id>` | 手动重跑（同键有未结束任务时会拒绝） |
+| `cancel <id>` | 取消；running 先中断会话 |
+| `open <id>` | 打印打开该任务会话的命令 |
+| `types` | 已注册类型 |
+
+---
+
+## 配置
+
+见 [config.example.yaml](config.example.yaml)。只有 `workspace` 和 `data` 必填。
+
+新增一种任务 = 加一段 `types`：
+
+```yaml
+types:
+  analyze:
+    executor: agent          # program | agent
+    prompt: ./prompts/analyze.md
+    model: deepseek/deepseek-flash
+    timeoutSeconds: 1800
+    maxAttempts: 2
+    dedupe: "analyze:{bug}"
+```
+
+- `program`：入口文件默认导出函数，入参是 `payload`，可以调用 `produce` 产出下游任务。
+- `agent`：一条任务一个 opencode 会话，提示词模板支持 `{{task_id}}` `{{payload_json}}` 和 payload 任意字段。
+- `dedupe`：`{payload 字段}`、`{date}`、`{bucket5m}`。
+
+---
+
+## 三条不变量
+
+1. **同一任务不会被跑两次**：一条更新完成「选行 + 置 running + 起租约」，跨进程只有一个能拿到；崩溃后租约过期自动回收。
+2. **同一幂等键不会堆两条未结束任务**：`(type, dedupe_key)` 在 pending/running 上唯一。
+3. **租约 > 超时 + 余量**：租约由配置派生，不单独开放。
+
+---
+
+## 目录
+
+```
+bin/taskpipe.mjs        跨平台入口（npm bin；Windows 的 shim 由 npm 生成）
+src/
+  cli.ts              命令入口
+  config.ts           配置分层与校验
+  store.ts            SQLite：tasks / task_events / meta，认领与租约
+  consumer.ts         消费循环（并发、心跳、回收、优雅退出）
+  exec.ts             执行器契约
+  executors/
+    program.ts        程序执行器（加载入口文件 + 超时）
+    agent.ts          agent 执行器（一条任务一个会话）
+  runtime/opencode.ts opencode 运行时（serve 复用 + 稳定收尾）
+  prompt.ts           模板与幂等键渲染
+  workspace.ts        产物快照（只记录）
+  log.ts              日志
+jobs/                 示例程序任务
+prompts/              示例提示词
+test/                 node:test
+```
+
+---
+
+## 测试
+
+```powershell
+npm run typecheck
+npm test
+```
+
+覆盖：认领互斥、幂等、租约回收、重试间隔、取消、端到端（program 执行器 + 下游任务）。

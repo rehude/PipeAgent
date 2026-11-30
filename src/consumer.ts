@@ -1,0 +1,156 @@
+import os from "node:os";
+import { loadConfig, type ResolvedConfig } from "./config.ts";
+import { Logger } from "./log.ts";
+import { Store, type TaskRow } from "./store.ts";
+import { OpenCodeRuntime } from "./runtime/opencode.ts";
+import { runProgram } from "./executors/program.ts";
+import { runAgent } from "./executors/agent.ts";
+import type { ExecContext } from "./exec.ts";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export type ConsumeOptions = {
+  configPath: string;
+  once?: boolean;
+  types?: string[];
+  concurrency?: number;
+};
+
+function maxTimeoutSeconds(cfg: ResolvedConfig): number {
+  let max = 60;
+  for (const t of Object.values(cfg.types)) {
+    if (t.enabled && t.timeoutSeconds > max) max = t.timeoutSeconds;
+  }
+  return max;
+}
+
+function leaseFor(cfg: ResolvedConfig, task: TaskRow): number {
+  const t = cfg.types[task.type];
+  const timeout = t?.timeoutSeconds ?? 900;
+  return timeout + cfg.engine.leaseMarginSeconds;
+}
+
+/**
+ * 消费者：认领 → 执行 → 落结果。
+ * 同一台机器可以起多个，靠数据库原子认领互斥。
+ */
+export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<number> {
+  let cfg = loadConfig(opts.configPath);
+  const store = new Store(cfg.dbPath);
+
+  let runtime: OpenCodeRuntime | null = null;
+  const runtimeFor = async (): Promise<OpenCodeRuntime> => {
+    if (!runtime) runtime = new OpenCodeRuntime(cfg, log);
+    await runtime.ensure();
+    return runtime;
+  };
+
+  const active = new Map<string, Promise<void>>();
+  let stopping = false;
+  let slot = 0;
+  let lastPrune = 0;
+
+  const onSignal = (): void => {
+    if (stopping) return;
+    stopping = true;
+    log.warn("收到停止信号：不再认领新任务，等在跑的任务结束（再按一次强制退出）");
+    process.once("SIGINT", () => process.exit(130));
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+
+  const execute = async (task: TaskRow): Promise<void> => {
+    const type = cfg.types[task.type];
+    const timeout = type?.timeoutSeconds ?? 900;
+    const leaseSec = leaseFor(cfg, task);
+    let lost = false;
+
+    // claim 时用「最长的租约」保证不误判过期，认领后立刻按本任务时长收窄
+    if (!store.heartbeat(task.id, task.worker, leaseSec)) {
+      log.warn(`${task.id} 认领后租约已失效，跳过`);
+      return;
+    }
+
+    const hb = setInterval(() => {
+      if (!store.heartbeat(task.id, task.worker, leaseSec)) {
+        lost = true;
+        log.warn(`${task.id} 租约丢失：放弃本轮结果`);
+      }
+    }, Math.max(10, cfg.engine.heartbeatSeconds) * 1000);
+    hb.unref?.();
+
+    const ctx: ExecContext = { task, cfg, log, store, runtime: runtimeFor };
+    try {
+      const outcome = type?.executor === "agent" ? await runAgent(ctx) : await runProgram(ctx);
+
+      if (lost) return;
+      if (outcome.rateLimited) {
+        store.rateLimited(task.id, task.worker, outcome.result || "provider 限流（429）");
+        log.warn(`${task.id} 限流，退回队列（不计 attempts）`);
+        return;
+      }
+      const ok = store.complete(task.id, task.worker, {
+        result: outcome.result,
+        artifacts: outcome.artifacts,
+        sessionId: outcome.sessionId,
+      });
+      if (!ok) {
+        log.warn(`${task.id} 完成时已不持有租约，结果作废`);
+        return;
+      }
+      log.info(`完成 ${task.id}（${task.type}，${outcome.artifacts.length} 个产物，$${outcome.cost.toFixed(6)}）`);
+    } catch (e) {
+      if (lost) return;
+      const msg = e instanceof Error ? e.message : String(e);
+      store.fail(task.id, task.worker, msg);
+      log.error(`失败 ${task.id}（${task.type}）：${msg}`);
+    } finally {
+      clearInterval(hb);
+    }
+  };
+
+  const reap = (): void => {
+    const rows = store.reapExpired(cfg.engine.leaseRecoverySeconds);
+    for (const r of rows) {
+      log.warn(`租约过期回收 ${r.id}（attempts=${r.attempts}/${r.max_attempts} → ${r.status}）`);
+    }
+  };
+
+  try {
+    while (!stopping) {
+      cfg = loadConfig(opts.configPath);
+      const concurrency = Math.max(1, opts.concurrency ?? cfg.engine.concurrency);
+      reap();
+
+      if (Date.now() - lastPrune > 3600_000) {
+        store.pruneEvents(cfg.engine.eventKeepDays);
+        lastPrune = Date.now();
+      }
+
+      while (!stopping && active.size < concurrency) {
+        const task = store.claim({
+          worker: `${os.hostname()}#${process.pid}#${slot++}`,
+          leaseSec: maxTimeoutSeconds(cfg) + cfg.engine.leaseMarginSeconds,
+          retryGapMinutes: cfg.engine.retryGapMinutes,
+          types: opts.types,
+        });
+        if (!task) break;
+        log.info(`认领 ${task.id}（${task.type}${task.title ? `，${task.title}` : ""}，第 ${task.attempts} 次）`);
+        const p = execute(task).finally(() => { active.delete(task.id); });
+        active.set(task.id, p);
+      }
+
+      if (opts.once) break;
+      await sleep(Math.max(1, cfg.engine.pollSeconds) * 1000);
+    }
+
+    if (active.size > 0) log.info(`等待 ${active.size} 条任务结束…`);
+    await Promise.allSettled([...active.values()]);
+    return 0;
+  } finally {
+    for (const t of ["SIGINT", "SIGTERM"] as const) process.removeListener(t, onSignal);
+    const rt = runtime as OpenCodeRuntime | null;
+    if (rt !== null && rt.owned) rt.detach();
+    store.close();
+  }
+}

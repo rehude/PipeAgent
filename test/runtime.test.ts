@@ -1,0 +1,137 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { OpenCodeRuntime } from "../src/runtime/opencode.ts";
+import type { ResolvedConfig } from "../src/config.ts";
+import { Logger } from "../src/log.ts";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** 假 opencode serve：先返回 running，再返回成功，用来验证「稳定收尾」 */
+async function fakeServer(): Promise<{ base: string; close: () => Promise<void> }> {
+  let sessionPolls = 0;
+  let activePolls = 0;
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? "";
+    const send = (body: unknown): void => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (url.startsWith("/api/provider")) return send({ data: [] });
+
+    if (url === "/api/session" && req.method === "POST") return send({ data: { id: "ses_fake" } });
+
+    if (url.endsWith("/prompt")) return send({});
+
+    if (url === "/api/session/active") {
+      activePolls++;
+      // 前两次还在跑，之后空闲
+      return send({ data: activePolls <= 2 ? { ses_fake: { type: "running" } } : {} });
+    }
+    if (url.endsWith("/inbox")) return send({ data: [] });
+
+    if (url.endsWith("/message")) {
+      return send({
+        data: [{
+          type: "assistant", finish: "stop", time: { created: 2 },
+          content: [{ type: "text", text: "DOC=/tmp/demo.md" }],
+        }],
+      });
+    }
+    if (url === "/api/session/ses_fake") {
+      sessionPolls++;
+      // 第一次还没 outcome，之后成功
+      return send({ data: { outcome: sessionPolls <= 1 ? "" : "succeeded", cost: 0.0123 } });
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  return {
+    base: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+function fakeCfg(root: string): ResolvedConfig {
+  return {
+    configPath: path.join(root, "config.yaml"),
+    rootDir: root,
+    name: "test",
+    workspace: root,
+    data: path.join(root, "data"),
+    engine: {
+      concurrency: 1, pollSeconds: 1, leaseMarginSeconds: 300, heartbeatSeconds: 60,
+      retryGapMinutes: 0, leaseRecoverySeconds: 0, maxAttempts: 3, eventKeepDays: 7,
+    },
+    types: {},
+    runtime: { kind: "opencode", port: 1, model: "deepseek/deepseek-flash", permissions: "opencode.json" },
+    log: { dir: path.join(root, "logs"), keepDays: 1 },
+    dbPath: path.join(root, "data", "taskpipe.db"),
+    logDir: path.join(root, "logs"),
+  };
+}
+
+test("waitForResult：等空闲且连续两次确认后才收尾，取最后一条正常回复", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "taskpipe-rt-"));
+  fs.writeFileSync(path.join(root, "opencode.json"), "{}", "utf8");
+  const cfg = fakeCfg(root);
+  fs.mkdirSync(cfg.logDir, { recursive: true });
+
+  const fake = await fakeServer();
+  const rt = new OpenCodeRuntime(cfg, new Logger(cfg.logDir, { quiet: true }));
+  // 跳过真实 serve 启动，直接指向假服务
+  (rt as unknown as { base: string; auth: string }).base = fake.base;
+  (rt as unknown as { base: string; auth: string }).auth =
+    "Basic " + Buffer.from("opencode:pw").toString("base64");
+
+  const sid = await rt.createSession({ title: "t", model: "deepseek/deepseek-flash" });
+  assert.equal(sid, "ses_fake");
+  await rt.prompt(sid, "hello");
+
+  const result = await rt.waitForResult(sid, 10_000, 50);
+  assert.equal(result.status, "ok");
+  assert.equal(result.text, "DOC=/tmp/demo.md");
+  assert.equal(result.cost, 0.0123);
+  await fake.close();
+});
+
+test("waitForResult：超时会中断并返回 timeout", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "taskpipe-rt2-"));
+  fs.writeFileSync(path.join(root, "opencode.json"), "{}", "utf8");
+  const cfg = fakeCfg(root);
+  fs.mkdirSync(cfg.logDir, { recursive: true });
+
+  let interrupted = false;
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? "";
+    const send = (body: unknown): void => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (url === "/api/session/active") return send({ data: { ses_x: { type: "running" } } });
+    if (url.endsWith("/inbox")) return send({ data: [] });
+    if (url.endsWith("/interrupt")) { interrupted = true; return send({}); }
+    if (url === "/api/session/ses_x") return send({ data: { outcome: "", cost: 0 } });
+    send({});
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  const rt = new OpenCodeRuntime(cfg, new Logger(cfg.logDir, { quiet: true }));
+  (rt as unknown as { base: string; auth: string }).base = `http://127.0.0.1:${port}`;
+  (rt as unknown as { base: string; auth: string }).auth =
+    "Basic " + Buffer.from("opencode:pw").toString("base64");
+
+  const result = await rt.waitForResult("ses_x", 600, 50);
+  assert.equal(result.status, "timeout");
+  assert.equal(interrupted, true);
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await sleep(10);
+});

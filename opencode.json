@@ -1,0 +1,18 @@
+{
+  "permissions": [
+    { "action": "*", "resource": "*", "effect": "allow" },
+
+    { "action": "edit", "resource": "*", "effect": "deny" },
+    { "action": "edit", "resource": "${workspace}/**", "effect": "allow" },
+
+    { "action": "shell", "resource": "*git*commit*", "effect": "deny" },
+    { "action": "shell", "resource": "*git*push*", "effect": "deny" },
+    { "action": "shell", "resource": "*git*checkout*", "effect": "deny" },
+    { "action": "shell", "resource": "*git*reset*", "effect": "deny" },
+    { "action": "shell", "resource": "*git*clean*", "effect": "deny" },
+
+    { "action": "shell", "resource": "rm *", "effect": "deny" },
+    { "action": "shell", "resource": "del *", "effect": "deny" },
+    { "action": "shell", "resource": "Remove-Item *", "effect": "deny" }
+  ]
+}

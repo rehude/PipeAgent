@@ -1,0 +1,64 @@
+import type { ResolvedConfig } from "./config.ts";
+import type { Logger } from "./log.ts";
+import type { Store, TaskRow } from "./store.ts";
+import type { OpenCodeRuntime } from "./runtime/opencode.ts";
+
+export type ExecOutcome = {
+  result: string;
+  artifacts: string[];
+  sessionId: string;
+  cost: number;
+  rateLimited: boolean;
+  retryable: boolean;
+};
+
+export type ExecContext = {
+  task: TaskRow;
+  cfg: ResolvedConfig;
+  log: Logger;
+  store: Store;
+  runtime: () => Promise<OpenCodeRuntime>;
+};
+
+export type Executor = (ctx: ExecContext) => Promise<ExecOutcome>;
+
+export function emptyOutcome(): ExecOutcome {
+  return { result: "", artifacts: [], sessionId: "", cost: 0, rateLimited: false, retryable: true };
+}
+
+/** 判断一段文本是否像 provider 限流（429），这类失败不计 attempts */
+export function looksRateLimited(text: string): boolean {
+  return /\b429\b|rate.?limit|too many requests/i.test(text);
+}
+
+export function clip(text: string, max = 2000): string {
+  const s = (text ?? "").trim();
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+export type ProgramResult =
+  | string
+  | {
+      result?: string;
+      artifacts?: string[];
+      retryable?: boolean;
+      rateLimited?: boolean;
+    }
+  | void;
+
+export type ProgramFn = (ctx: {
+  task: TaskRow;
+  payload: Record<string, unknown>;
+  title: string;
+  workspace: string;
+  data: string;
+  produce: (input: {
+    type: string;
+    payload?: Record<string, unknown>;
+    title?: string;
+    dedupe?: string;
+    runAt?: string;
+    priority?: number;
+  }) => { id: string; deduped: boolean };
+  log: (msg: string) => void;
+}) => Promise<ProgramResult> | ProgramResult;

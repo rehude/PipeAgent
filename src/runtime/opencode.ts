@@ -1,0 +1,465 @@
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import type { ResolvedConfig } from "../config.ts";
+import type { Logger } from "../log.ts";
+
+type Saved = { port: number; password: string; pid: number; at: string; workdir: string; configHash: string };
+
+type ChatMessage = {
+  id?: string;
+  type?: string;
+  finish?: string;
+  time?: { created?: number };
+  content?: Array<{ type?: string; text?: string }>;
+};
+
+export type RunResult = {
+  status: "ok" | "timeout" | "failed";
+  outcome: string;
+  text: string;
+  cost: number;
+  messages: ChatMessage[];
+};
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function basic(password: string): string {
+  return "Basic " + Buffer.from(`opencode:${password}`).toString("base64");
+}
+
+export function resolveOpencodeExe(): string {
+  const fromEnv = process.env.OPENCODE_BIN;
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+  const appData = process.env.APPDATA ?? "";
+  const candidates = [
+    path.join(appData, "npm", "node_modules", "@opencode", "cli", "bin", "opencode.exe"),
+  ];
+  for (const c of candidates) if (fs.existsSync(c)) return c;
+  for (const name of process.platform === "win32" ? ["opencode.exe", "opencode.cmd", "opencode"] : ["opencode"]) {
+    const found = which(name);
+    if (found) return found;
+  }
+  throw new Error("找不到 opencode 可执行文件：设置 OPENCODE_BIN 或把 opencode 放进 PATH");
+}
+
+function which(name: string): string | null {
+  const pathVar = process.env.PATH ?? "";
+  for (const dir of pathVar.split(path.delimiter)) {
+    if (!dir) continue;
+    const full = path.join(dir, name);
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+export function terminatePid(pid: number | undefined): void {
+  if (!pid) return;
+  try {
+    if (process.platform === "win32") {
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 15_000 });
+    } else {
+      process.kill(pid, "SIGTERM");
+    }
+  } catch {
+    try { process.kill(pid); } catch { /* 已经退出 */ }
+  }
+}
+
+/**
+ * opencode 运行时（第一个 AgentRuntime 实现）。
+ *  - serve 按需启动、跨命令复用（server.json + 健康检查）
+ *  - 一条任务一个会话
+ *  - 完成判定：不是活跃 + 待处理为空 + 连续两次确认
+ */
+export class OpenCodeRuntime {
+  private cfg: ResolvedConfig;
+  private log: Logger;
+  private serverFile: string;
+  private serveLog: string;
+  private base = "";
+  private auth = "";
+  private child: ChildProcess | null = null;
+  private startedHere = false;
+  private configHash: string;
+
+  constructor(cfg: ResolvedConfig, log: Logger) {
+    this.cfg = cfg;
+    this.log = log;
+    this.serverFile = path.join(cfg.data, "opencode-server.json");
+    this.serveLog = path.join(cfg.logDir, "opencode-serve.log");
+    this.configHash = createHash("sha256")
+      .update(this.permissionsContent() + "|" + path.resolve(cfg.workspace))
+      .digest("hex")
+      .slice(0, 16);
+  }
+
+  get owned(): boolean { return this.startedHere && this.child !== null; }
+  get url(): string { return this.base || "(未启动)"; }
+  get attachCommand(): string { return this.base ? `opencode --server ${this.base}` : "(未启动)"; }
+
+  private permissionsContent(): string {
+    const file = path.isAbsolute(this.cfg.runtime.permissions)
+      ? this.cfg.runtime.permissions
+      : path.resolve(this.cfg.rootDir, this.cfg.runtime.permissions);
+    let text = "{}";
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      this.log.warn(`权限文件读不到（按空配置继续）：${file}`);
+    }
+    return text.replaceAll("${workspace}", this.cfg.workspace.replace(/\\/g, "/"));
+  }
+
+  private builtEnv(): NodeJS.ProcessEnv {
+    return { ...process.env, OPENCODE_CONFIG_CONTENT: this.permissionsContent() };
+  }
+
+  private readSaved(): Saved | null {
+    try {
+      const j = JSON.parse(fs.readFileSync(this.serverFile, "utf8")) as Partial<Saved>;
+      if (j.port && j.password) return j as Saved;
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  private save(port: number, password: string): void {
+    try {
+      fs.mkdirSync(this.cfg.data, { recursive: true });
+      const saved: Saved = {
+        port, password, pid: this.child?.pid ?? 0, at: new Date().toISOString(),
+        workdir: path.resolve(this.cfg.workspace), configHash: this.configHash,
+      };
+      fs.writeFileSync(this.serverFile, JSON.stringify(saved), "utf8");
+    } catch { /* 记不下来不影响运行 */ }
+  }
+
+  private async health(port: number, password: string): Promise<boolean> {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/provider`, {
+        headers: { Authorization: basic(password) },
+        signal: AbortSignal.timeout(4000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  private async healthRetry(port: number, password: string): Promise<boolean> {
+    if (await this.health(port, password)) return true;
+    await sleep(1000);
+    return await this.health(port, password);
+  }
+
+  private useSaved(saved: Saved): void {
+    this.base = `http://127.0.0.1:${saved.port}`;
+    this.auth = basic(saved.password);
+  }
+
+  private async tryReuse(): Promise<boolean> {
+    const saved = this.readSaved();
+    if (!saved) return false;
+    if (!(await this.healthRetry(saved.port, saved.password))) {
+      terminatePid(saved.pid);
+      try { fs.unlinkSync(this.serverFile); } catch { /* ignore */ }
+      return false;
+    }
+    this.useSaved(saved);
+    if (saved.configHash === this.configHash) return true;
+
+    // 配置/工作区变了：没有活跃会话就重启，否则先复用，等空闲后由下一次启动处理
+    try {
+      const active = await this.activeSessions();
+      if (active.size > 0) {
+        this.log.warn(`opencode serve 配置已变化，但还有 ${active.size} 个活跃会话；先复用`);
+        return true;
+      }
+    } catch { /* 读不到活跃会话时按空闲处理 */ }
+    this.log.info("opencode serve 配置已变化且无活跃会话，重启");
+    terminatePid(saved.pid);
+    try { fs.unlinkSync(this.serverFile); } catch { /* ignore */ }
+    this.base = "";
+    this.auth = "";
+    return false;
+  }
+
+  private async portFree(port: number): Promise<boolean> {
+    const net = await import("node:net");
+    return await new Promise<boolean>((resolve) => {
+      const srv = net.createServer();
+      srv.once("error", () => resolve(false));
+      srv.once("listening", () => srv.close(() => resolve(true)));
+      srv.listen(port, "127.0.0.1");
+    });
+  }
+
+  private rotateServeLog(): void {
+    const max = 10 * 1024 * 1024;
+    try {
+      if (fs.statSync(this.serveLog).size < max) return;
+      const old = `${this.serveLog}.1`;
+      try { fs.rmSync(old, { force: true }); } catch { /* ignore */ }
+      fs.renameSync(this.serveLog, old);
+    } catch { /* 不存在或被占用时忽略 */ }
+  }
+
+  async ensure(): Promise<void> {
+    if (this.base && await this.health(this.basePort(), this.basePassword())) return;
+    if (await this.tryReuse()) return;
+
+    fs.mkdirSync(path.dirname(this.serveLog), { recursive: true });
+    this.rotateServeLog();
+
+    let port = this.cfg.runtime.port;
+    let free = false;
+    for (let i = 0; i < 20; i++) {
+      if (await this.portFree(port + i)) { port = port + i; free = true; break; }
+    }
+    if (!free) throw new Error(`端口 ${this.cfg.runtime.port}~${this.cfg.runtime.port + 19} 都被占用`);
+
+    const marker = `=== ${new Date().toISOString()} run=${randomUUID()} port=${port} ===`;
+    fs.appendFileSync(this.serveLog, `\n${marker}\n`, "utf8");
+    const fd = fs.openSync(this.serveLog, "a");
+
+    this.log.info(`启动 opencode serve：port=${port}`);
+    const exe = resolveOpencodeExe();
+    const child = spawn(exe, ["serve", "--hostname", "127.0.0.1", `--port=${port}`], {
+      cwd: this.cfg.workspace,
+      env: this.builtEnv(),
+      detached: true,
+      windowsHide: true,
+      stdio: ["ignore", fd, fd],
+    });
+    fs.closeSync(fd);
+    this.child = child;
+    this.startedHere = true;
+    child.once("exit", (code) => this.log.warn(`opencode serve 退出（code=${code}）`));
+
+    const password = await this.waitPasswordFromFile(marker);
+    this.base = `http://127.0.0.1:${port}`;
+    this.auth = basic(password);
+    this.save(port, password);
+    this.log.info(`opencode 服务就绪：${this.base}`);
+  }
+
+  private basePort(): number {
+    const m = this.base.match(/:(\d+)$/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  private basePassword(): string {
+    return Buffer.from(this.auth.replace(/^Basic /, ""), "base64").toString("utf8").split(":").slice(1).join(":");
+  }
+
+  private async waitPasswordFromFile(marker: string): Promise<string> {
+    for (let i = 0; i < 120; i++) {
+      await sleep(500);
+      let text = "";
+      try { text = fs.readFileSync(this.serveLog, "utf8"); } catch { continue; }
+      const at = text.lastIndexOf(marker);
+      const chunk = at >= 0 ? text.slice(at) : text;
+      const matches = [...chunk.matchAll(/password\s+(\S+)/g)];
+      const last = matches[matches.length - 1]?.[1];
+      if (last) return last;
+    }
+    throw new Error(`opencode serve 60s 内没有输出密码，检查 ${this.serveLog}`);
+  }
+
+  private async call<T>(method: string, pathname: string, body?: unknown, timeoutMs = 60_000): Promise<T> {
+    const res = await fetch(this.base + pathname, {
+      method,
+      headers: { Authorization: this.auth, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`${method} ${pathname} → ${res.status} ${text.slice(0, 300)}`);
+    if (!text) return {} as T;
+    return JSON.parse(text) as T;
+  }
+
+  async createSession(input: { title: string; model: string }): Promise<string> {
+    const [providerID, id] = input.model.split("/");
+    if (!providerID || !id) throw new Error(`模型格式必须是 provider/model，当前：${input.model || "空"}`);
+    const res = await this.call<{ data?: { id?: string } }>("POST", "/api/session", {
+      title: input.title,
+      location: { directory: this.cfg.workspace },
+      model: { providerID, id },
+    });
+    const sid = res.data?.id;
+    if (!sid) throw new Error(`创建会话失败：${JSON.stringify(res).slice(0, 200)}`);
+    return sid;
+  }
+
+  async prompt(sessionId: string, text: string): Promise<void> {
+    await this.call("POST", `/api/session/${sessionId}/prompt`, { text }, 90_000);
+  }
+
+  async session(sessionId: string): Promise<{ outcome: string; cost: number }> {
+    const res = await this.call<{ data?: { outcome?: string; cost?: number } }>(
+      "GET", `/api/session/${sessionId}`, undefined, 20_000,
+    );
+    return { outcome: res.data?.outcome ?? "", cost: res.data?.cost ?? 0 };
+  }
+
+  async messages(sessionId: string): Promise<ChatMessage[]> {
+    const res = await this.call<{ data?: ChatMessage[] }>("GET", `/api/session/${sessionId}/message`, undefined, 30_000);
+    return res.data ?? [];
+  }
+
+  async activeSessions(): Promise<Set<string>> {
+    const res = await this.call<{ data?: unknown }>("GET", "/api/session/active", undefined, 20_000);
+    const out = new Set<string>();
+    const d = res.data;
+    if (Array.isArray(d)) {
+      for (const item of d) {
+        if (typeof item === "string") out.add(item);
+        else if (item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string") {
+          out.add((item as { id: string }).id);
+        }
+      }
+    } else if (d && typeof d === "object") {
+      for (const id of Object.keys(d as Record<string, unknown>)) out.add(id);
+    }
+    return out;
+  }
+
+  async inbox(sessionId: string): Promise<unknown[]> {
+    const res = await this.call<{ data?: unknown[] }>("GET", `/api/session/${sessionId}/inbox`, undefined, 20_000);
+    return Array.isArray(res.data) ? res.data : [];
+  }
+
+  async interrupt(sessionId: string): Promise<void> {
+    try {
+      await this.call("POST", `/api/session/${sessionId}/interrupt`, {}, 15_000);
+    } catch {
+      // 中断失败不覆盖原始错误
+    }
+  }
+
+  /** 轮询到「稳定完成」：不是活跃 + 待处理为空 + 连续两次 */
+  async waitForResult(sessionId: string, timeoutMs: number, pollMs = 3000): Promise<RunResult> {
+    const t0 = Date.now();
+    let outcome = "";
+    let stable = 0;
+    while (Date.now() - t0 < timeoutMs) {
+      await sleep(pollMs);
+      let s: { outcome: string; cost: number };
+      try {
+        s = await this.session(sessionId);
+      } catch (e) {
+        this.log.warn(`读取会话状态失败：${e instanceof Error ? e.message : String(e)}`);
+        stable = 0;
+        continue;
+      }
+      if (!s.outcome) { stable = 0; continue; }
+
+      let active: Set<string>;
+      let pending: unknown[];
+      try {
+        [active, pending] = await Promise.all([this.activeSessions(), this.inbox(sessionId)]);
+      } catch {
+        stable = 0;
+        continue;
+      }
+      if (!active.has(sessionId) && pending.length === 0) {
+        stable++;
+        if (stable >= 2) { outcome = s.outcome; break; }
+      } else {
+        stable = 0;
+      }
+    }
+
+    if (!outcome) {
+      await this.interrupt(sessionId);
+      return { status: "timeout", outcome: "", text: "", cost: 0, messages: [] };
+    }
+
+    await sleep(1000);
+    const messages = await this.messages(sessionId);
+    const s = await this.session(sessionId);
+    const stops = messages.filter((m) => m.type === "assistant" && m.finish === "stop");
+    const finalMsg = stops.reduce<ChatMessage | undefined>((best, m) => {
+      if (!best) return m;
+      return (m.time?.created ?? 0) >= (best.time?.created ?? 0) ? m : best;
+    }, undefined);
+    const text = (finalMsg?.content ?? [])
+      .filter((c) => c.type === "text" && typeof c.text === "string")
+      .map((c) => c.text as string)
+      .join("\n")
+      .trim();
+
+    return {
+      status: outcome === "succeeded" ? "ok" : "failed",
+      outcome, text, cost: s.cost, messages,
+    };
+  }
+
+  stop(): void {
+    if (this.child) {
+      terminatePid(this.child.pid);
+      this.child = null;
+      this.startedHere = false;
+    }
+    try { fs.unlinkSync(this.serverFile); } catch { /* ignore */ }
+  }
+
+  /** 命令退出但保留 serve（下次复用） */
+  detach(): void {
+    if (!this.child) return;
+    try { this.child.unref(); } catch { /* ignore */ }
+    for (const s of [this.child.stdin, this.child.stdout, this.child.stderr]) {
+      try { (s as unknown as { unref?: () => void } | null)?.unref?.(); } catch { /* ignore */ }
+    }
+    this.child = null;
+  }
+
+  hostname(): string {
+    return os.hostname();
+  }
+}
+
+/**
+ * 只读当前 serve 的地址（不启动服务）：open 命令用。
+ */
+export function readServerInfo(cfg: ResolvedConfig): { base: string; password: string } | null {
+  try {
+    const saved = JSON.parse(
+      fs.readFileSync(path.join(cfg.data, "opencode-server.json"), "utf8"),
+    ) as Partial<Saved>;
+    if (saved.port && saved.password) {
+      return { base: `http://127.0.0.1:${saved.port}`, password: saved.password };
+    }
+  } catch { /* 没在跑 */ }
+  return null;
+}
+
+/**
+ * 只中断会话，不启动/停止服务：cancel 命令用。
+ * 读 server.json 直接请求；服务没在跑就静默失败（任务照样置 cancelled）。
+ */
+export async function interruptBySavedServer(cfg: ResolvedConfig, sessionId: string): Promise<boolean> {
+  let saved: Saved | null = null;
+  try {
+    saved = JSON.parse(fs.readFileSync(path.join(cfg.data, "opencode-server.json"), "utf8")) as Saved;
+  } catch {
+    return false;
+  }
+  if (!saved?.port || !saved.password) return false;
+  try {
+    const res = await fetch(`http://127.0.0.1:${saved.port}/api/session/${sessionId}/interrupt`, {
+      method: "POST",
+      headers: { Authorization: basic(saved.password), "content-type": "application/json" },
+      body: JSON.stringify({}),
+      signal: AbortSignal.timeout(15_000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}

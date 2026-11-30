@@ -1,0 +1,26 @@
+{
+  "name": "taskpipe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "统一任务调度：cron / agent / 程序 用同一个入口产任务，由程序或 agent 消费",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "taskpipe": "bin/taskpipe.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --no-warnings --test test/*.test.ts",
+    "status": "node bin/taskpipe.mjs list --limit 20",
+    "once": "node bin/taskpipe.mjs consume --once"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

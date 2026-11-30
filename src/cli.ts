@@ -1,0 +1,358 @@
+import { loadConfig, typeOf, type ResolvedConfig, type TypeConfig } from "./config.ts";
+import { Logger } from "./log.ts";
+import { Store, formatTime, type TaskRow } from "./store.ts";
+import { renderDedupe } from "./prompt.ts";
+import { runConsume } from "./consumer.ts";
+import { interruptBySavedServer, readServerInfo } from "./runtime/opencode.ts";
+
+type Args = { pos: string[]; opts: Map<string, string[]> };
+
+function parse(argv: string[]): Args {
+  const pos: string[] = [];
+  const opts = new Map<string, string[]>();
+  const add = (k: string, v: string): void => {
+    const cur = opts.get(k) ?? [];
+    cur.push(v);
+    opts.set(k, cur);
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i] as string;
+    if (a === "--") { pos.push(...argv.slice(i + 1)); break; }
+    if (a.startsWith("--")) {
+      const body = a.slice(2);
+      const eq = body.indexOf("=");
+      if (eq >= 0) {
+        add(body.slice(0, eq), body.slice(eq + 1));
+        continue;
+      }
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        add(body, next);
+        i++;
+      } else {
+        add(body, "");
+      }
+      continue;
+    }
+    pos.push(a);
+  }
+  return { pos, opts };
+}
+
+function opt(args: Args, name: string): string | undefined {
+  const v = args.opts.get(name);
+  return v === undefined ? undefined : (v[v.length - 1] as string);
+}
+
+function has(args: Args, name: string): boolean {
+  return args.opts.has(name);
+}
+
+function parseRunAt(raw: string): string {
+  const rel = raw.match(/^\+(\d+)([smhd])$/);
+  if (rel) {
+    const n = Number(rel[1]);
+    const unit = rel[2] === "s" ? 1 : rel[2] === "m" ? 60 : rel[2] === "h" ? 3600 : 86400;
+    return formatTime(new Date(Date.now() + n * unit * 1000));
+  }
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(raw)) {
+    const text = raw.replace("T", " ");
+    return text.length === 16 ? `${text}:00` : text;
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) throw new Error(`时间格式看不懂：${raw}（支持 "2026-12-01 09:00" / "+30m" / ISO）`);
+  return formatTime(d);
+}
+
+function parsePayload(args: Args): Record<string, unknown> {
+  const rawJson = opt(args, "payload-json");
+  if (rawJson !== undefined) {
+    let v: unknown;
+    try {
+      v = JSON.parse(rawJson);
+    } catch (e) {
+      throw new Error(`--payload-json 不是合法 JSON：${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("--payload-json 必须是 JSON 对象");
+    return v as Record<string, unknown>;
+  }
+  const out: Record<string, unknown> = {};
+  for (const item of args.opts.get("payload") ?? []) {
+    const eq = item.indexOf("=");
+    if (eq <= 0) throw new Error(`--payload 需要 k=v 形式：${item}`);
+    const key = item.slice(0, eq);
+    const raw = item.slice(eq + 1);
+    try {
+      out[key] = JSON.parse(raw) as unknown;
+    } catch {
+      out[key] = raw;
+    }
+  }
+  return out;
+}
+
+function pad(s: string, n: number): string {
+  const w = [...s].length;
+  return w >= n ? s : s + " ".repeat(n - w);
+}
+
+function printTask(task: TaskRow): void {
+  console.log(`${task.id}  ${task.type}  ${task.status}  attempts=${task.attempts}/${task.max_attempts}`);
+  if (task.title) console.log(`  title     ${task.title}`);
+  if (task.dedupe_key) console.log(`  dedupe    ${task.dedupe_key}`);
+  console.log(`  run_at    ${task.run_at}`);
+  console.log(`  created   ${task.created_at}`);
+  if (task.started_at) console.log(`  started   ${task.started_at}`);
+  if (task.finished_at) console.log(`  finished  ${task.finished_at}`);
+  if (task.parent_id) console.log(`  parent    ${task.parent_id}`);
+  if (task.session_id) console.log(`  session   ${task.session_id}`);
+  if (task.result) console.log(`  result    ${task.result.replace(/\n/g, "\n            ")}`);
+  if (task.error) console.log(`  error     ${task.error.replace(/\n/g, "\n            ")}`);
+  const artifacts = JSON.parse(task.artifacts || "[]") as string[];
+  if (artifacts.length > 0) console.log(`  artifacts ${artifacts.join(", ")}`);
+  if (task.payload && task.payload !== "{}") console.log(`  payload   ${task.payload}`);
+}
+
+function help(): void {
+  console.log(`taskpipe — 统一任务调度
+
+用法：taskpipe <命令> [参数]   （全局：--config <file>）
+
+  produce <type>            生产任务（唯一写入口）
+      --payload k=v         可多次；值按 JSON 解析
+      --payload-json '{...}'  整段入参
+      --title "..."  --dedupe KEY  --run-at "+30m"  --priority N  --parent <id>
+      --json                输出任务对象
+
+  consume                   常驻消费（--once 跑一轮；--type a,b 只消费指定类型；--concurrency N）
+  list                      看任务（--status --type --limit --queue --json）
+  show <id>                 任务详情 + 事件流 + 下游任务
+  retry <id>                手动重跑
+  cancel <id>               取消（running 会先中断会话）
+  open <id>                 打印打开该任务会话的命令
+  types                     已注册的任务类型
+  config                    打印解析后的配置路径与目录
+
+示例：
+  taskpipe produce scan
+  taskpipe produce analyze --payload bug=1122334 --title "排一下 1122334"
+  taskpipe consume --once
+  taskpipe list --status failed`);
+}
+
+function makeStore(cfg: ResolvedConfig): Store {
+  return new Store(cfg.dbPath);
+}
+
+async function main(): Promise<number> {
+  const raw = parse(process.argv.slice(2));
+  const cmd = raw.pos[0];
+
+  if (!cmd || cmd === "help" || has(raw, "help")) {
+    help();
+    return 0;
+  }
+
+  let cfg: ResolvedConfig;
+  try {
+    cfg = loadConfig(opt(raw, "config"));
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    return 2;
+  }
+
+  const needsConsole = cmd === "consume";
+  const log = new Logger(cfg.logDir, { quiet: !needsConsole, keepDays: cfg.log.keepDays });
+
+  switch (cmd) {
+    case "produce": {
+      const typeName = raw.pos[1];
+      if (!typeName) { console.error("用法：taskpipe produce <type> [--payload k=v]"); return 2; }
+      let type: TypeConfig;
+      try {
+        type = typeOf(cfg, typeName);
+      } catch (e) {
+        console.error(e instanceof Error ? e.message : String(e));
+        return 2;
+      }
+      const payload = parsePayload(raw);
+      const tpl = opt(raw, "dedupe") ?? type.dedupe;
+      const dedupeKey = tpl ? renderDedupe(tpl, payload) : "";
+      const runAtRaw = opt(raw, "run-at");
+      const store = makeStore(cfg);
+      try {
+        const r = store.produce({
+          type: typeName,
+          payload,
+          title: opt(raw, "title") ?? "",
+          dedupeKey,
+          runAt: runAtRaw ? parseRunAt(runAtRaw) : undefined,
+          priority: Number(opt(raw, "priority") ?? 0) || 0,
+          parentId: opt(raw, "parent") ?? "",
+          maxAttempts: type.maxAttempts,
+        });
+        if (has(raw, "json")) {
+          console.log(JSON.stringify({ ...r.task, deduped: r.deduped }, null, 2));
+        } else {
+          console.log(r.deduped ? `${r.task.id}（已存在，幂等命中）` : r.task.id);
+        }
+        return 0;
+      } finally {
+        store.close();
+      }
+    }
+
+    case "consume": {
+      const typesRaw = opt(raw, "type");
+      const concurrencyRaw = opt(raw, "concurrency");
+      return await runConsume({
+        configPath: cfg.configPath,
+        once: has(raw, "once"),
+        types: typesRaw ? typesRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+        concurrency: concurrencyRaw ? Number(concurrencyRaw) : undefined,
+      }, log);
+    }
+
+    case "list": {
+      const store = makeStore(cfg);
+      try {
+        const status = opt(raw, "status");
+        const typeFilter = opt(raw, "type");
+        const limit = Number(opt(raw, "limit") ?? 50) || 50;
+        const rows = has(raw, "queue") ? store.queue(limit) : store.list({ status, type: typeFilter, limit });
+        if (has(raw, "json")) {
+          console.log(JSON.stringify(rows, null, 2));
+          return 0;
+        }
+        if (rows.length === 0) {
+          console.log("（没有任务）");
+          return 0;
+        }
+        const counts = store.counts().map((c) => `${c.status}=${c.n}`).join(" ");
+        console.log(`${pad("id", 22)}${pad("type", 14)}${pad("status", 11)}${pad("try", 7)}${pad("created", 20)}title`);
+        for (const t of rows) {
+          console.log(
+            pad(t.id, 22) + pad(t.type, 14) + pad(t.status, 11)
+            + pad(`${t.attempts}/${t.max_attempts}`, 7) + pad(t.created_at, 20) + (t.title || ""),
+          );
+        }
+        console.log(`\n${rows.length} 条${counts ? `｜${counts}` : ""}`);
+        return 0;
+      } finally {
+        store.close();
+      }
+    }
+
+    case "show": {
+      const id = raw.pos[1];
+      if (!id) { console.error("用法：taskpipe show <id>"); return 2; }
+      const store = makeStore(cfg);
+      try {
+        const task = store.get(id);
+        if (!task) { console.error(`任务不存在：${id}`); return 1; }
+        if (has(raw, "json")) {
+          console.log(JSON.stringify({ task, events: store.eventsOf(id), children: store.children(id) }, null, 2));
+          return 0;
+        }
+        printTask(task);
+        const children = store.children(id);
+        if (children.length > 0) {
+          console.log(`\n下游任务（${children.length}）：`);
+          for (const c of children) console.log(`  ${c.id}  ${c.type}  ${c.status}`);
+        }
+        console.log("\n事件：");
+        for (const e of store.eventsOf(id)) {
+          console.log(`  ${e.at}  ${pad(e.kind, 16)}${e.message}`);
+        }
+        return 0;
+      } finally {
+        store.close();
+      }
+    }
+
+    case "retry": {
+      const id = raw.pos[1];
+      if (!id) { console.error("用法：taskpipe retry <id>"); return 2; }
+      const store = makeStore(cfg);
+      try {
+        const r = store.retry(id);
+        if (!r.ok) { console.error(r.reason); return 1; }
+        console.log(`已重新入队：${id}`);
+        return 0;
+      } finally {
+        store.close();
+      }
+    }
+
+    case "cancel": {
+      const id = raw.pos[1];
+      if (!id) { console.error("用法：taskpipe cancel <id>"); return 2; }
+      const store = makeStore(cfg);
+      try {
+        const task = store.get(id);
+        if (!task) { console.error(`任务不存在：${id}`); return 1; }
+        if (task.status === "running" && task.session_id) {
+          const ok = await interruptBySavedServer(cfg, task.session_id);
+          console.log(ok ? `已中断会话 ${task.session_id}` : `会话中断失败（服务可能没在跑），仍置为 cancelled`);
+        }
+        store.cancel(id);
+        console.log(`已取消：${id}`);
+        return 0;
+      } finally {
+        store.close();
+      }
+    }
+
+    case "open": {
+      const id = raw.pos[1];
+      if (!id) { console.error("用法：taskpipe open <id>"); return 2; }
+      const store = makeStore(cfg);
+      try {
+        const task = store.get(id);
+        if (!task) { console.error(`任务不存在：${id}`); return 1; }
+        if (!task.session_id) { console.error(`${id} 没有会话（program 任务或尚未开始）`); return 1; }
+        const info = readServerInfo(cfg);
+        if (!info) { console.error("opencode serve 没在跑，先跑一次 consume"); return 1; }
+        const cmdText = `opencode --server ${info.base}`;
+        console.log(`会话：${task.session_id}`);
+        console.log(`打开：${cmdText}`);
+        if (has(raw, "run")) {
+          const { spawnSync } = await import("node:child_process");
+          spawnSync(cmdText, { shell: true, stdio: "inherit" });
+        }
+        return 0;
+      } finally {
+        store.close();
+      }
+    }
+
+    case "types": {
+      if (has(raw, "json")) {
+        console.log(JSON.stringify(cfg.types, null, 2));
+        return 0;
+      }
+      console.log(`${pad("type", 18)}${pad("executor", 11)}${pad("timeout", 9)}${pad("attempts", 10)}target`);
+      for (const [name, t] of Object.entries(cfg.types)) {
+        const target = t.executor === "program" ? t.entry : t.prompt;
+        console.log(
+          pad(name, 18) + pad(t.executor, 11) + pad(`${t.timeoutSeconds}s`, 9)
+          + pad(String(t.maxAttempts), 10) + target + (t.enabled ? "" : "  (disabled)"),
+        );
+      }
+      return 0;
+    }
+
+    case "config": {
+      console.log(JSON.stringify({ configPath: cfg.configPath, workspace: cfg.workspace, data: cfg.data, dbPath: cfg.dbPath, logDir: cfg.logDir }, null, 2));
+      return 0;
+    }
+
+    default:
+      console.error(`未知命令：${cmd}\n`);
+      help();
+      return 2;
+  }
+}
+
+const code = await main();
+process.exitCode = code;

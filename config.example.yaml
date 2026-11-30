@@ -1,0 +1,54 @@
+name: taskpipe
+
+# 工作区：产物与 agent 的工作目录（必填，必须已存在）
+workspace: D:/my-docs
+
+# 运行态：数据库 / 日志 / 锁（必填）
+data: ~/.taskpipe
+
+# 引擎参数：全部有默认值，通常不用写
+engine:
+  concurrency: 4
+  pollSeconds: 5
+  leaseMarginSeconds: 300      # 租约 = 任务超时 + 该余量（派生，不单独配租约）
+  heartbeatSeconds: 60         # 心跳 = 租约 / 3（派生，别调大过租约）
+  retryGapMinutes: 15          # 业务失败后的重试间隔
+  leaseRecoverySeconds: 30     # 租约过期（崩溃/被 kill）后多久重新排队
+  maxAttempts: 3
+  eventKeepDays: 30
+
+# 任务类型：新增一种任务 = 加一段
+types:
+  # 定时巡检：程序执行，产出下游任务
+  scan:
+    executor: program
+    entry: ./jobs/scan.mjs
+    timeoutSeconds: 300
+    dedupe: "scan:{bucket5m}"
+
+  # 一条缺陷 = 一个会话
+  analyze:
+    executor: agent
+    prompt: ./prompts/analyze.md
+    model: deepseek/deepseek-flash
+    timeoutSeconds: 1800
+    maxAttempts: 2
+    dedupe: "analyze:{bug}"
+
+  # 每天出报表：程序执行
+  report:
+    executor: program
+    entry: ./jobs/report.mjs
+    timeoutSeconds: 600
+    dedupe: "report:daily:{date}"
+
+# 只有 agent 执行器会用到
+runtime:
+  kind: opencode
+  port: 4096
+  model: deepseek/deepseek-flash
+  permissions: ./opencode.json   # 支持 ${workspace} 占位符，启动时替换
+
+log:
+  dir: ""                        # 空 = <data>/logs
+  keepDays: 14
