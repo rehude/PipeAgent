@@ -75,6 +75,7 @@ function fakeCfg(root: string): ResolvedConfig {
     firstRun: { mode: "since", sinceDays: 7 },
     runtime: { kind: "opencode", port: 1, model: "deepseek/deepseek-flash", permissions: "opencode.json" },
     cronn: { config: "", api: "" },
+    code: { mirrors: path.join(root, "mirrors"), repos: path.join(root, "repos.json") },
     required: [],
     log: { dir: path.join(root, "logs"), keepDays: 1 },
     dbPath: path.join(root, "data", "pipeagent.db"),

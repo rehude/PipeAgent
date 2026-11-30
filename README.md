@@ -112,6 +112,23 @@ firstRun:
 - 指纹 = id + 工作区 + 标题 + 状态 + 处理人 + 最后修改；任一变化就是新指纹 → 新任务。
 - 水位（`watermark:<source>`）与首跑标记存在数据库 `meta` 里。
 
+### 读代码（gread）
+
+`tools/gread.mjs` 是模型读代码的唯一入口：直接 `git cat-file/grep/ls-tree` 读 bare mirror，
+输出统一是 `repo@sha:文件:行`，引用可以直接抄进文档。
+
+```yaml
+code:
+  mirrors: "%LOCALAPPDATA%/tapd-bug-bot/mirrors"   # 只读镜像目录
+  repos: ./repos.json                              # 仓清单（name + branches）
+```
+
+- 启动 serve 时自动注入 `PIPEAGENT_DATA/MIRRORS/REPOS` 并把 `tools/` 加到 PATH，模型直接 `gread ...` 即可。
+- `jobs/mirror-sync.mjs`（cronn 每 30 分钟产一条）负责 `git fetch --prune`，保证镜像不太旧。
+- 不冻结 pin：gread 解析 mirror 当前 ref；同一次读取里的 sha 仍是固定的，证据锚点照样成立。
+- 自检：`pipeagent produce gread-check`，一条 120 秒的会话，返回 `gread --sha` 的输出。
+
+
 
 ### 本机专属配置（config.local.yaml）
 
@@ -200,12 +217,15 @@ src/
   executors/
     program.ts        程序执行器（加载入口文件 + 超时）
     agent.ts          agent 执行器（一条任务一个会话）
+  adapters/tapd.ts    TAPD 只读取数 + 内容指纹
   runtime/opencode.ts opencode 运行时（serve 复用 + 稳定收尾）
   prompt.ts           模板与幂等键渲染
   workspace.ts        产物快照（只记录）
+  doctor.ts           体检（必选项 / 消费者 / cronn）
   log.ts              日志
-jobs/                 示例程序任务
-prompts/              示例提示词
+tools/gread.mjs       模型读代码的唯一入口（只读 mirror，repo@sha:file:line）
+jobs/                 内置任务（scan / mirror-sync）与示例
+prompts/              提示词模板
 test/                 node:test
 ```
 

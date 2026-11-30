@@ -62,6 +62,13 @@ export type CronnConfig = {
   api: string;
 };
 
+export type CodeConfig = {
+  /** 只读镜像目录（gread 与 mirror-sync 共用） */
+  mirrors: string;
+  /** 仓清单（JSON：{repos:[{name,branches}]}） */
+  repos: string;
+};
+
 export type ResolvedConfig = {
   configPath: string;
   /** 本机覆盖文件；空 = 未使用 */
@@ -78,6 +85,7 @@ export type ResolvedConfig = {
   firstRun: { mode: "since" | "all" | "none"; sinceDays: number };
   runtime: RuntimeConfig;
   cronn: CronnConfig;
+  code: CodeConfig;
   /** 必须存在的项：`consume` 或 `produce <type>` */
   required: string[];
   log: { dir: string; keepDays: number };
@@ -308,6 +316,12 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     api: str(cronnRaw.api),
   };
 
+  const codeRaw = (raw.code ?? {}) as Record<string, unknown>;
+  const code: CodeConfig = {
+    mirrors: str(codeRaw.mirrors) ? resolveFrom(rootDir, str(codeRaw.mirrors)) : path.join(data, "mirrors"),
+    repos: str(codeRaw.repos) ? resolveFrom(rootDir, str(codeRaw.repos)) : path.join(rootDir, "repos.json"),
+  };
+
   const requiredRaw = Array.isArray(raw.required) ? (raw.required as unknown[]) : [];
   const required = requiredRaw.map((v) => String(v ?? "").trim()).filter(Boolean);
   for (const item of required) {
@@ -329,6 +343,7 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     firstRun,
     runtime,
     cronn,
+    code,
     required,
     log: { dir: logDir, keepDays: Math.max(1, num(logRaw.keepDays, 14)) },
     dbPath: path.join(data, "pipeagent.db"),

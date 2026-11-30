@@ -1,0 +1,44 @@
+{
+  "env_branch_policy": {
+    "rule": "查问题前必须先确认环境对应的分支，再读代码；本地 checkout 的分支不一定是线上跑的版本。分支名按仓取值，以 repos[].branches 为准 —— 不是全平台都叫 test/release。",
+    "branch_names": "allinone → test + release（JDK8 线）与 test21 + release21（JDK21 线，只迁移了部分服务）；schsys/clue → test + release；aicenter → test21 + release21（该仓的 test/release 是停更的历史分支，勿用）",
+    "confirm": "名字拿不准时比最后提交时间取新者：for b in test release test21 release21; do echo -n \"$b \"; git -C <repo root> log -1 --format='%ci %h %s' origin/$b 2>/dev/null; done",
+    "test": "测试环境（vs2 / vs4 / vs5 / vs6 / vs7 / vs8 / vs9）→ 对应仓库的 test 分支；allinone 已升级 JDK21 的服务读 test21",
+    "release": "预发布 / 生产（xs / ff / hf / kf 与 ws / ps / gf / ... / mf、uh / jh / kh 等）→ 对应仓库的 release 分支；allinone 已升级 JDK21 的服务读 release21",
+    "howto": "git -C <repo root> show <分支>:<文件路径> | grep -n <关键字>  —— 一秒定位部署版本的那行代码",
+    "avoid": "不要全 ref / 全 blob 扫描（一个文件在历史里可有上千 blob，Windows 上几分钟起步）；工作区与 target/classes 都可能是旧版本。"
+  },
+  "repos": [
+    {
+      "name": "allinone",
+      "root": "D:/lingshi/release-cloud-service-allinone",
+      "layout": "多模块单体，root 下有 lingshi-*-service 子目录；JDK21 升级中的服务代码在 test21/release21",
+      "branches": { "test": "test", "release": "release", "test21": "test21", "release21": "release21" }
+    },
+    {
+      "name": "schsys",
+      "root": "D:/lingshi/lingshi-schsys-service",
+      "layout": "单模块，root 本身即 lingshi-schsys-service",
+      "branches": { "test": "test", "release": "release" }
+    },
+    {
+      "name": "clue",
+      "root": "D:/lingshi/lingshi-clue-service",
+      "layout": "单模块，root 本身即 lingshi-clue-service",
+      "branches": { "test": "test", "release": "release" }
+    },
+    {
+      "name": "aicenter",
+      "root": "D:/lingshi/lingshi-aicenter-service",
+      "layout": "多模块单体，5 个 lingshi-*-service 模块；其中 aitalk/aiteach 为嵌套模块，src 在二级目录（lingshi-aitalk-service/aitalk-service），dir 记相对仓库根路径",
+      "branches": { "test": "test21", "release": "release21" },
+      "schema_overrides": {
+        "airecommend": ["divx_ai_center"],
+        "aitalk": ["divx_ai_center"],
+        "aiteach": ["divx_ai_center"],
+        "mcpclient": ["divx_ai_center"],
+        "mcpserver": ["divx_ai_center"]
+      }
+    }
+  ]
+}

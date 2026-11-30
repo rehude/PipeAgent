@@ -1,0 +1,3 @@
+#!/bin/sh
+# gread 的 POSIX 入口（Git Bash 用；PowerShell 用同目录的 gread.cmd）
+exec node --no-warnings "$(dirname "$0")/gread.mjs" "$@"

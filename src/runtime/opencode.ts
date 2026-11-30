@@ -93,7 +93,12 @@ export class OpenCodeRuntime {
     this.serverFile = path.join(cfg.data, "opencode-server.json");
     this.serveLog = path.join(cfg.logDir, "opencode-serve.log");
     this.configHash = createHash("sha256")
-      .update(this.permissionsContent() + "|" + path.resolve(cfg.workspace))
+      .update([
+        this.permissionsContent(),
+        path.resolve(cfg.workspace),
+        path.resolve(cfg.code.mirrors),
+        path.resolve(cfg.code.repos),
+      ].join("|"))
       .digest("hex")
       .slice(0, 16);
   }
@@ -116,7 +121,18 @@ export class OpenCodeRuntime {
   }
 
   private builtEnv(): NodeJS.ProcessEnv {
-    return { ...process.env, OPENCODE_CONFIG_CONTENT: this.permissionsContent() };
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      OPENCODE_CONFIG_CONTENT: this.permissionsContent(),
+      PIPEAGENT_DATA: this.cfg.data,
+      PIPEAGENT_MIRRORS: this.cfg.code.mirrors,
+      PIPEAGENT_REPOS: this.cfg.code.repos,
+    };
+    // 把项目自带的 tools 放到 PATH 最前，模型可以直接调 gread
+    const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+    const dirs = [path.join(this.cfg.rootDir, "tools")];
+    env[key] = [...dirs, env[key] ?? ""].filter(Boolean).join(path.delimiter);
+    return env;
   }
 
   private readSaved(): Saved | null {

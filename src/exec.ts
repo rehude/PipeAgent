@@ -52,6 +52,7 @@ export type ProgramFn = (ctx: {
   title: string;
   workspace: string;
   data: string;
+  code: { mirrors: string; repos: string };
   sources: SourceConfig[];
   firstRun: { mode: "since" | "all" | "none"; sinceDays: number };
   meta: { get: (key: string) => string; set: (key: string, value: string) => void };

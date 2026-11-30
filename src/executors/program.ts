@@ -58,6 +58,7 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
     title: task.title,
     workspace: cfg.workspace,
     data: cfg.data,
+    code: cfg.code,
     sources: cfg.sources,
     firstRun: cfg.firstRun,
     meta: { get: (k: string) => store.getMeta(k), set: (k: string, v: string) => store.setMeta(k, v) },

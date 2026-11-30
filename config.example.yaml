@@ -61,12 +61,23 @@ types:
     timeoutSeconds: 600
     dedupe: "report:daily:{date}"
 
+  # 镜像同步：给 gread 提供较新的只读代码
+  mirror-sync:
+    executor: program
+    entry: ./jobs/mirror-sync.mjs
+    timeoutSeconds: 900
+
 # 只有 agent 执行器会用到
 runtime:
   kind: opencode
   port: 4096
   model: deepseek/deepseek-flash
   permissions: ./opencode.json   # 支持 ${workspace} 占位符，启动时替换
+
+# 代码读取：gread（tools/）与 mirror-sync 共用
+code:
+  mirrors: "%LOCALAPPDATA%/tapd-bug-bot/mirrors"   # 只读 bare mirror 目录
+  repos: ./repos.json                              # 仓清单（name + branches）
 
 # 与 cronn 对接（doctor 用；不填则 doctor 只做本地检查）
 cronn:
