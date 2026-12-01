@@ -150,6 +150,13 @@ function deltaFilter(source: SourceConfig, watermark: string | null): Record<str
   return { modified: `>${text}` };
 }
 
+/** 客户端过滤：TAPD 的负向过滤参数会被静默忽略，所以状态排除必须自己做 */
+export function filterSkipped(bugs: Bug[], skipStatus: string[]): Bug[] {
+  if (skipStatus.length === 0) return bugs;
+  const skip = new Set(skipStatus.map((s) => s.toLowerCase()));
+  return bugs.filter((b) => !skip.has(b.status.toLowerCase()));
+}
+
 /** 跑一个 source：所有工作区都成功才算成功（任一失败就不采信、不推进水位） */
 export async function runSource(
   source: SourceConfig, token: string, watermark: string | null,
@@ -180,7 +187,8 @@ export async function runSource(
         bugs: [], workspaces: workspaces.length, requests: stats.requests,
       };
     }
-    return { id: source.id, name, ok: true, error: "", bugs: [...merged.values()], workspaces: workspaces.length, requests: stats.requests };
+    const kept = filterSkipped([...merged.values()], source.skipStatus);
+    return { id: source.id, name, ok: true, error: "", bugs: kept, workspaces: workspaces.length, requests: stats.requests };
   } catch (e) {
     return { id: source.id, name, ok: false, error: e instanceof Error ? e.message : String(e), bugs: [], workspaces: 0, requests: stats.requests };
   }

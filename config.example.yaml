@@ -24,11 +24,13 @@ sources:
     workspaces: auto              # auto = 我参与的全部工作区
     filter: { current_owner: 某某 }
     mode: full                    # full = 每轮全量；delta = 按最后修改增量
+    skipStatus: ["closed"]        # 客户端过滤已关闭（TAPD 负向过滤会被忽略）
   # - id: group-todo
   #   name: 组内待办
   #   workspaces: [33124411]
   #   filter: { custom_field_6: 中台六组, status: status_1 }
   #   mode: full
+  #   skipStatus: ["closed"]
 
 # 首跑策略：since = 只分析最近 N 天创建的；all = 全部；none = 只建基线不分析
 firstRun:

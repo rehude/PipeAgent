@@ -16,6 +16,8 @@ export type SourceConfig = {
   filter: Record<string, string>;
   mode: SourceMode;
   overlapMinutes: number;
+  /** 取数后客户端过滤掉的状态码（默认 ["closed"]；空数组 = 不过滤） */
+  skipStatus: string[];
   enabled: boolean;
 };
 
@@ -176,8 +178,7 @@ export function resolveLocalPath(rootDir: string, explicit?: string): string {
   return "";
 }
 
-function parseDedupeScope(v: unknown, typeName: string): DedupeScope {
-  const scope = typeof v === "string" ? v : "active";
+function parseDedupeScope(v: unknown, typeName: string): DedupeScope {  const scope = typeof v === "string" ? v : "active";
   if (scope !== "active" && scope !== "ever") {
     throw new Error(`types.${typeName}.dedupeScope 只能是 active 或 ever，当前是：${scope}`);
   }
@@ -224,14 +225,27 @@ function parseSources(v: unknown): SourceConfig[] {
       filter,
       mode,
       overlapMinutes: Math.max(0, num(s.overlapMinutes, 30)),
+      skipStatus: parseSkipStatus(s.skipStatus, id),
       enabled: s.enabled !== false,
     });
   }
   return out;
 }
 
-function parseFirstRun(v: unknown): { mode: "since" | "all" | "none"; sinceDays: number } {
-  const raw = (v ?? {}) as Record<string, unknown>;
+function parseSkipStatus(v: unknown, sourceId: string): string[] {
+  if (v === undefined) return ["closed"];
+  if (!Array.isArray(v)) throw new Error(`source ${sourceId} 的 skipStatus 必须是字符串数组`);
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new Error(`source ${sourceId} 的 skipStatus 里有非法项：${String(item)}`);
+    }
+    out.push(item.trim().toLowerCase());
+  }
+  return out;
+}
+
+function parseFirstRun(v: unknown): { mode: "since" | "all" | "none"; sinceDays: number } {  const raw = (v ?? {}) as Record<string, unknown>;
   const mode = str(raw.mode, "since");
   if (mode !== "since" && mode !== "all" && mode !== "none") {
     throw new Error(`firstRun.mode 只能是 since / all / none，当前是：${mode}`);

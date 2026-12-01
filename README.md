@@ -111,6 +111,7 @@ firstRun:
 
 - token：`TAPD_ACCESS_TOKEN` 或 `~/.tapd.json` 的 `access_token`。
 - 指纹 = id + 工作区 + 标题 + 状态 + 处理人 + 最后修改；任一变化就是新指纹 → 新任务。
+- `skipStatus`：取数后按状态码过滤，默认 `["closed"]`（TAPD 的负向过滤会被静默忽略，所以必须客户端做）。想分析已关闭缺陷就写 `[]`。
 - 水位（`watermark:<source>`）与首跑标记存在数据库 `meta` 里。
 
 ### 读代码（gread）
