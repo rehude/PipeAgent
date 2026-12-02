@@ -359,7 +359,8 @@ async function main(): Promise<number> {
         const target = t.executor === "program" ? t.entry : t.prompt;
         console.log(
           pad(name, 18) + pad(t.executor, 11) + pad(`${t.timeoutSeconds}s`, 9)
-          + pad(String(t.maxAttempts), 10) + target + (t.enabled ? "" : "  (disabled)"),
+          + pad(String(t.maxAttempts), 10) + target + (t.enabled ? "" : "  (disabled)")
+          + (t.requireArtifacts ? "  (requireArtifacts 已废弃，改用 artifacts.require)" : ""),
         );
       }
       return 0;
