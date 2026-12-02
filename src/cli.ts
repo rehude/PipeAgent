@@ -193,6 +193,7 @@ async function main(): Promise<number> {
           payload,
           title: opt(raw, "title") ?? "",
           dedupeKey,
+          dedupeScope: type.dedupeScope,
           runAt: runAtRaw ? parseRunAt(runAtRaw) : undefined,
           priority: Number(opt(raw, "priority") ?? 0) || 0,
           parentId: opt(raw, "parent") ?? "",

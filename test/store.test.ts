@@ -109,6 +109,64 @@ test("幂等 ever：已完成的任务也占键；换键可再产", () => {
   s.close();
 });
 
+test("ever：失败（未终态）也占键，巡检不会再产一条", () => {
+  const s = new Store(tmpDb());
+  const a = s.produce({
+    type: "analyze", payload: { id: "1" }, dedupeKey: "analyze:1:x", dedupeScope: "ever", maxAttempts: 3,
+  });
+  const t = s.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 });
+  assert.equal(t?.id, a.task.id);
+  s.fail(a.task.id, "w", "boom");
+
+  const b = s.produce({
+    type: "analyze", payload: { id: "1" }, dedupeKey: "analyze:1:x", dedupeScope: "ever", maxAttempts: 3,
+  });
+  assert.equal(b.deduped, true, "非终态失败仍占键，不会被巡检重产");
+  assert.equal(b.task.id, a.task.id);
+  assert.equal(s.list({ type: "analyze" }).length, 1);
+  s.close();
+});
+
+test("ever：人工取消也占键，不会被巡检复活", () => {
+  const s = new Store(tmpDb());
+  const a = s.produce({
+    type: "analyze", payload: { id: "2" }, dedupeKey: "analyze:2:x", dedupeScope: "ever",
+  });
+  s.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 });
+  s.cancel(a.task.id);
+
+  const b = s.produce({
+    type: "analyze", payload: { id: "2" }, dedupeKey: "analyze:2:x", dedupeScope: "ever",
+  });
+  assert.equal(b.deduped, true);
+  assert.equal(b.task.id, a.task.id);
+  assert.equal(s.get(a.task.id)?.status, "cancelled");
+  s.close();
+});
+
+test("手动 retry：同键已有终态行时清空本行键再重跑", () => {
+  const s = new Store(tmpDb());
+  const a = s.produce({ type: "job", payload: {}, dedupeKey: "k1", dedupeScope: "ever" });
+  const t = s.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 });
+  assert.equal(t?.id, a.task.id);
+  s.fail(a.task.id, "w", "boom");
+
+  // 模拟迁移前遗留：同键的历史 done 行（dedupe_ever=0，不占唯一索引）
+  const raw = new DatabaseSync(s.dbPath);
+  raw.prepare(
+    "INSERT INTO tasks (id, type, payload, dedupe_key, dedupe_ever, run_at, status, attempts, max_attempts, created_at, updated_at) VALUES (?, 'job', '{}', 'k1', 0, ?, 'done', 1, 3, ?, ?)",
+  ).run("t_legacy_done", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "2026-01-01 00:00:00");
+  raw.close();
+
+  const r = s.retry(a.task.id);
+  assert.equal(r.ok, true);
+  const row = s.get(a.task.id);
+  assert.equal(row?.status, "pending");
+  assert.equal(row?.dedupe_key, "");
+  assert.match(s.eventsOf(a.task.id).map((e) => e.message).join("|"), /清空幂等键/);
+  s.close();
+});
+
 test("迁移：v1 库（无 dedupe_ever）打开后补列并保留数据", () => {
   const path = tmpDb();
   const s = new Store(path);
@@ -123,13 +181,47 @@ test("迁移：v1 库（无 dedupe_ever）打开后补列并保留数据", () =>
   raw.close();
 
   const s2 = new Store(path);
-  assert.equal(s2.getMeta("schema_version"), "2");
+  assert.equal(s2.getMeta("schema_version"), "3");
   assert.equal(s2.get(p.task.id)?.id, p.task.id, "数据保留");
 
   const check = new DatabaseSync(path, { readOnly: true });
   const cols = check.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>;
   check.close();
   assert.ok(cols.some((c) => c.name === "dedupe_ever"), "列已补上");
+  s2.close();
+});
+
+test("迁移：v2 库升级到 v3（终态占键索引 + 两张新表）", () => {
+  const path = tmpDb();
+  const s = new Store(path);
+  const a = s.produce({ type: "job", payload: {}, dedupeKey: "k", dedupeScope: "ever" });
+  s.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 });
+  s.complete(a.task.id, "w", { result: "ok", artifacts: [], sessionId: "" });
+  s.close();
+
+  // 退回 v2：旧索引（不含 failed/cancelled）+ 删掉 v3 新表 + 版本号
+  const raw = new DatabaseSync(path);
+  raw.exec("DROP INDEX IF EXISTS uq_dedupe_ever");
+  raw.exec(`
+    CREATE UNIQUE INDEX uq_dedupe_ever ON tasks(type, dedupe_key)
+      WHERE dedupe_ever = 1 AND dedupe_key <> '' AND status IN ('pending','running','done')
+  `);
+  raw.exec("DROP TABLE IF EXISTS task_runs");
+  raw.exec("DROP TABLE IF EXISTS notifications");
+  raw.prepare("UPDATE meta SET value = '2' WHERE key = 'schema_version'").run();
+  raw.close();
+
+  const s2 = new Store(path);
+  assert.equal(s2.getMeta("schema_version"), "3");
+  const check = new DatabaseSync(path, { readOnly: true });
+  const idx = check.prepare("SELECT sql FROM sqlite_master WHERE name='uq_dedupe_ever'").get() as { sql?: string };
+  const tables = check.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>;
+  check.close();
+  assert.match(idx.sql ?? "", /failed/);
+  assert.match(idx.sql ?? "", /cancelled/);
+  assert.ok(tables.some((t) => t.name === "task_runs"));
+  assert.ok(tables.some((t) => t.name === "notifications"));
+  assert.equal(s2.get(a.task.id)?.status, "done", "数据保留");
   s2.close();
 });
 

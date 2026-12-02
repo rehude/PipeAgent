@@ -69,7 +69,7 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tasks (
@@ -109,6 +109,42 @@ CREATE TABLE IF NOT EXISTS task_events (
   message TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, id);
+
+CREATE TABLE IF NOT EXISTS task_runs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id     TEXT NOT NULL,
+  attempt     INTEGER NOT NULL,
+  worker      TEXT NOT NULL DEFAULT '',
+  session_id  TEXT NOT NULL DEFAULT '',
+  model       TEXT NOT NULL DEFAULT '',
+  started_at  TEXT NOT NULL,
+  finished_at TEXT NOT NULL DEFAULT '',
+  status      TEXT NOT NULL DEFAULT 'running',
+  cost_usd    REAL NOT NULL DEFAULT 0,
+  fx_rate     REAL NOT NULL DEFAULT 0,
+  cost_cny    REAL NOT NULL DEFAULT 0,
+  tokens_json TEXT NOT NULL DEFAULT '{"input":0,"output":0,"reasoning":0,"cacheRead":0,"cacheWrite":0}',
+  error       TEXT NOT NULL DEFAULT '',
+  root_cause  TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_run_attempt ON task_runs(task_id, attempt);
+CREATE INDEX IF NOT EXISTS idx_run_finished ON task_runs(finished_at);
+CREATE INDEX IF NOT EXISTS idx_run_status ON task_runs(status);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id     TEXT NOT NULL DEFAULT '',
+  bug_id      TEXT NOT NULL DEFAULT '',
+  event       TEXT NOT NULL,
+  channel     TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'pending',
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  error       TEXT NOT NULL DEFAULT '',
+  created_at  TEXT NOT NULL,
+  sent_at     TEXT NOT NULL DEFAULT '',
+  UNIQUE (task_id, event, channel)
+);
+CREATE INDEX IF NOT EXISTS idx_notify_pending ON notifications(status, created_at);
 
 CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
@@ -168,6 +204,35 @@ export class Store {
           WHERE dedupe_ever = 1 AND dedupe_key <> '' AND status IN ('pending','running','done')
       `);
     }
+    if (cur < 3) {
+      // v3：终态（failed / cancelled）也占幂等键；重建唯一索引前先清历史重复
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.db.exec(`
+          UPDATE tasks SET dedupe_key = ''
+           WHERE dedupe_ever = 1 AND dedupe_key <> ''
+             AND id NOT IN (
+               SELECT id FROM (
+                 SELECT id, ROW_NUMBER() OVER (
+                   PARTITION BY type, dedupe_key ORDER BY created_at DESC, id DESC
+                 ) rn
+                   FROM tasks WHERE dedupe_ever = 1 AND dedupe_key <> ''
+               ) WHERE rn = 1
+             )
+        `);
+        this.db.exec("DROP INDEX IF EXISTS uq_dedupe_ever");
+        this.db.exec(`
+          CREATE UNIQUE INDEX uq_dedupe_ever
+            ON tasks(type, dedupe_key)
+            WHERE dedupe_ever = 1 AND dedupe_key <> ''
+              AND status IN ('pending','running','done','failed','cancelled')
+        `);
+        this.db.exec("COMMIT");
+      } catch (e) {
+        try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+        throw e;
+      }
+    }
     if (cur !== SCHEMA_VERSION) {
       this.db.prepare(
         "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -212,8 +277,9 @@ export class Store {
   // ---- produce ------------------------------------------------------------
 
   private findDedupe(type: string, key: string, scope: "active" | "ever"): TaskRow | undefined {
+    // ever：成功与所有终态（failed / cancelled）都占键，否则巡检每轮都会把失败任务再产一条
     const cond = scope === "ever"
-      ? "status IN ('pending','running','done')"
+      ? "status IN ('pending','running','done','failed','cancelled')"
       : "status IN ('pending','running')";
     return this.db.prepare(
       `SELECT * FROM tasks WHERE type = ? AND dedupe_key = ? AND ${cond} ORDER BY created_at DESC LIMIT 1`,
@@ -400,17 +466,28 @@ export class Store {
     const task = this.get(id);
     if (!task) return { ok: false, reason: `任务不存在：${id}` };
     if (task.status === "running") return { ok: false, reason: "任务正在跑，先 cancel 再 retry" };
+    let clearedKey = "";
     if (task.dedupe_key) {
       const exist = this.db.prepare(
         "SELECT id FROM tasks WHERE type = ? AND dedupe_key = ? AND status IN ('pending','running') AND id <> ? LIMIT 1",
       ).get(task.type, task.dedupe_key, id) as { id?: string } | undefined;
       if (exist?.id) return { ok: false, reason: `同键任务已在队列：${exist.id}（用 show 查看）` };
+      // 同键已有终态行（done/failed/cancelled）时，唯一索引会挡住置回 pending：
+      // 人工重跑优先，清空本行的键并在事件里留原键
+      const terminal = this.db.prepare(
+        "SELECT id FROM tasks WHERE type = ? AND dedupe_key = ? AND status IN ('done','failed','cancelled') AND id <> ? LIMIT 1",
+      ).get(task.type, task.dedupe_key, id) as { id?: string } | undefined;
+      if (terminal?.id) clearedKey = task.dedupe_key;
     }
     const now = nowIso();
     this.db.prepare(
-      "UPDATE tasks SET status = 'pending', attempts = 0, error = '', lease_until = '', worker = '', run_at = ?, updated_at = ? WHERE id = ?",
-    ).run(now, now, id);
-    this.addEvent(id, "retried", "手动重跑");
+      "UPDATE tasks SET status = 'pending', attempts = 0, error = '', lease_until = '', worker = '', dedupe_key = ?, run_at = ?, updated_at = ? WHERE id = ?",
+    ).run(clearedKey ? "" : task.dedupe_key, now, now, id);
+    this.addEvent(
+      id,
+      "retried",
+      clearedKey ? `手动重跑（清空幂等键 ${clearedKey}，同键已有终态任务）` : "手动重跑",
+    );
     return { ok: true, reason: "" };
   }
 
