@@ -55,7 +55,12 @@ types:
     maxAttempts: 2
     dedupe: "analyze:{id}:{fingerprint}"
     dedupeScope: ever
-    requireArtifacts: true       # 没有新增/修改文件就判失败
+    artifacts:                   # 产物按目录校验：只认本任务写出的文档
+      require:
+        - "{{doc_dir}}/原因分析文档.md"
+      watch:
+        - "{{doc_dir}}"
+        - "{{tmp_dir}}"
 
   # 每天出报表：程序执行
   report:

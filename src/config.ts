@@ -21,6 +21,13 @@ export type SourceConfig = {
   enabled: boolean;
 };
 
+export type ArtifactConfig = {
+  /** 必须存在且本次新建/更新的文件（相对 workspace，支持 {{payload 字段}} 模板） */
+  require: string[];
+  /** 快照范围（目录）；空则由 require 的父目录推导 */
+  watch: string[];
+};
+
 export type TypeConfig = {
   executor: ExecutorKind;
   /** program 执行器：入口文件（相对配置文件所在目录） */
@@ -35,7 +42,9 @@ export type TypeConfig = {
   dedupe: string;
   /** active = 仅未结束任务占键；ever = 已完成的任务也占键（同输入不重复分析） */
   dedupeScope: DedupeScope;
-  /** 必须产生文件：执行完工作区没有任何新增/修改文件就判失败 */
+  /** 产物校验（09 方案 N1）；空 = 不校验 */
+  artifacts: ArtifactConfig;
+  /** @deprecated 用 artifacts.require 代替；true = 工作区任一文件变化即算有产物 */
   requireArtifacts: boolean;
   enabled: boolean;
 };
@@ -245,6 +254,27 @@ function parseSkipStatus(v: unknown, sourceId: string): string[] {
   return out;
 }
 
+function parseArtifacts(v: unknown, typeName: string): ArtifactConfig {
+  if (v === undefined) return { require: [], watch: [] };
+  if (!isPlainObject(v)) throw new Error(`types.${typeName}.artifacts 必须是对象`);
+  const read = (key: "require" | "watch"): string[] => {
+    const raw = v[key];
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) throw new Error(`types.${typeName}.artifacts.${key} 必须是字符串数组`);
+    return raw.map((item) => {
+      if (typeof item !== "string" || !item.trim()) {
+        throw new Error(`types.${typeName}.artifacts.${key} 里有非法项：${String(item)}`);
+      }
+      return item.trim();
+    });
+  };
+  const out = { require: read("require"), watch: read("watch") };
+  if (out.require.length === 0 && out.watch.length === 0) {
+    throw new Error(`types.${typeName}.artifacts 是空的：require 与 watch 至少写一个`);
+  }
+  return out;
+}
+
 function parseFirstRun(v: unknown): { mode: "since" | "all" | "none"; sinceDays: number } {  const raw = (v ?? {}) as Record<string, unknown>;
   const mode = str(raw.mode, "since");
   if (mode !== "since" && mode !== "all" && mode !== "none") {
@@ -307,6 +337,7 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
       maxAttempts: Math.max(1, num(t.maxAttempts, engine.maxAttempts)),
       dedupe: str(t.dedupe),
       dedupeScope: parseDedupeScope(t.dedupeScope, name),
+      artifacts: parseArtifacts(t.artifacts, name),
       requireArtifacts: t.requireArtifacts === true,
       enabled: t.enabled !== false,
     };

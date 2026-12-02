@@ -4,6 +4,7 @@ import type { ExecContext, ExecOutcome, ProgramFn, ProgramResult } from "../exec
 import { clip, emptyOutcome } from "../exec.ts";
 import { safeJson } from "../prompt.ts";
 import { renderDedupe } from "../prompt.ts";
+import { buildArtifactSpec, missingRequiredForProgram } from "../artifacts.ts";
 
 /**
  * program 执行器：加载入口文件，调用 default（或 run），带超时。
@@ -88,6 +89,14 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
     out.artifacts = Array.isArray(raw.artifacts) ? raw.artifacts.map(String) : [];
     out.retryable = raw.retryable !== false;
     out.rateLimited = raw.rateLimited === true;
+  }
+
+  const spec = buildArtifactSpec(type, task, cfg);
+  if (spec && spec.require.length > 0) {
+    const missing = missingRequiredForProgram(cfg.workspace, spec.require, out.artifacts, task.started_at);
+    if (missing.length > 0) {
+      throw new Error(`缺少产物：${missing.join("、")}（返回值与磁盘上都没有本次新建/更新的文件）`);
+    }
   }
   return out;
 }
