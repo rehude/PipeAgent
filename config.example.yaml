@@ -62,12 +62,16 @@ types:
         - "{{doc_dir}}"
         - "{{tmp_dir}}"
 
-  # 每天出报表：程序执行
+  # 每天出报表：程序执行（读 tasks + task_runs，推送到 notify 渠道）
   report:
     executor: program
-    entry: ./jobs/report.mjs
-    timeoutSeconds: 600
-    dedupe: "report:daily:{date}"
+    entry: ./jobs/daily-report.mjs
+    timeoutSeconds: 120
+    maxAttempts: 2
+    dedupe: "report:{slot}:{date}"
+    dedupeScope: ever
+    artifacts:
+      require: ["reports/{{slot}}-{{date}}.md"]
 
   # 镜像同步：给 gread 提供较新的只读代码
   mirror-sync:
@@ -86,6 +90,24 @@ runtime:
 code:
   mirrors: "%LOCALAPPDATA%/tapd-bug-bot/mirrors"   # 只读 bare mirror 目录
   repos: ./repos.json                              # 仓清单（name + branches）
+
+# 通知（事件 → 策略 → 渠道）；密钥仍在旧文件里，配置只写路径
+notify:
+  enabled: true
+  events:
+    done:        { enabled: true,  types: [analyze] }
+    failedFirst: { enabled: true,  types: [analyze] }
+    failedFinal: { enabled: true,  types: ["*"] }
+    report:      { enabled: true,  types: [report] }
+  channels: [wecom]
+  wecom:
+    keyFile: "%LOCALAPPDATA%/tapd-bug-bot/notify.json"
+    mention: []
+  console:
+    enabled: false               # 真渠道没配好时，用它验证策略与文案
+  policy:
+    sameBugPerDay: true
+    windowHours: 48
 
 # 与 cronn 对接（doctor 用；不填则 doctor 只做本地检查）
 cronn:

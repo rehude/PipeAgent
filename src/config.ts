@@ -75,6 +75,23 @@ export type CronnConfig = {
   api: string;
 };
 
+export type NotifyEventConfig = { enabled: boolean; types: string[] };
+
+export type NotifyConfig = {
+  enabled: boolean;
+  /** 事件 → 是否推送 + 只推送哪些任务类型 */
+  events: Record<string, NotifyEventConfig>;
+  channels: string[];
+  wecom: { keyFile: string; mention: string[] };
+  console: { enabled: boolean };
+  policy: {
+    sameBugPerDay: boolean;
+    windowHours: number;
+    mergeCommitIntoDone: boolean;
+    mergeWindowMinutes: number;
+  };
+};
+
 export type CodeConfig = {
   /** 只读镜像目录（gread 与 mirror-sync 共用） */
   mirrors: string;
@@ -98,6 +115,7 @@ export type ResolvedConfig = {
   firstRun: { mode: "since" | "all" | "none"; sinceDays: number };
   runtime: RuntimeConfig;
   cronn: CronnConfig;
+  notify: NotifyConfig;
   code: CodeConfig;
   /** 必须存在的项：`consume` 或 `produce <type>` */
   required: string[];
@@ -275,6 +293,53 @@ function parseArtifacts(v: unknown, typeName: string): ArtifactConfig {
   return out;
 }
 
+const NOTIFY_EVENT_DEFAULTS: Record<string, NotifyEventConfig> = {
+  done: { enabled: true, types: ["analyze"] },
+  failedFirst: { enabled: true, types: ["analyze"] },
+  failedFinal: { enabled: true, types: ["*"] },
+  report: { enabled: true, types: ["report"] },
+  committed: { enabled: false, types: ["commit"] },
+};
+
+function parseNotify(raw: unknown): NotifyConfig {
+  const r = isPlainObject(raw) ? raw : {};
+  const rawEvents = isPlainObject(r.events) ? r.events : {};
+  const events: Record<string, NotifyEventConfig> = {};
+  for (const [key, def] of Object.entries(NOTIFY_EVENT_DEFAULTS)) {
+    const v = rawEvents[key];
+    if (v === undefined) {
+      events[key] = { enabled: def.enabled, types: [...def.types] };
+      continue;
+    }
+    if (!isPlainObject(v)) throw new Error(`notify.events.${key} 必须是对象`);
+    let types = [...def.types];
+    if (v.types !== undefined) {
+      if (!Array.isArray(v.types)) throw new Error(`notify.events.${key}.types 必须是字符串数组`);
+      types = v.types.map((x) => String(x));
+    }
+    events[key] = { enabled: v.enabled !== false, types };
+  }
+  const wecom = isPlainObject(r.wecom) ? r.wecom : {};
+  const consoleRaw = isPlainObject(r.console) ? r.console : {};
+  const policyRaw = isPlainObject(r.policy) ? r.policy : {};
+  return {
+    enabled: r.enabled !== false,
+    events,
+    channels: Array.isArray(r.channels) ? r.channels.map(String) : ["wecom"],
+    wecom: {
+      keyFile: str(wecom.keyFile, "%LOCALAPPDATA%/tapd-bug-bot/notify.json"),
+      mention: Array.isArray(wecom.mention) ? wecom.mention.map(String) : [],
+    },
+    console: { enabled: consoleRaw.enabled === true },
+    policy: {
+      sameBugPerDay: policyRaw.sameBugPerDay !== false,
+      windowHours: Math.max(1, num(policyRaw.windowHours, 48)),
+      mergeCommitIntoDone: policyRaw.mergeCommitIntoDone !== false,
+      mergeWindowMinutes: Math.max(1, num(policyRaw.mergeWindowMinutes, 15)),
+    },
+  };
+}
+
 function parseFirstRun(v: unknown): { mode: "since" | "all" | "none"; sinceDays: number } {  const raw = (v ?? {}) as Record<string, unknown>;
   const mode = str(raw.mode, "since");
   if (mode !== "since" && mode !== "all" && mode !== "none") {
@@ -364,6 +429,9 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     api: str(cronnRaw.api),
   };
 
+  const notify = parseNotify(raw.notify);
+  notify.wecom.keyFile = expandPath(notify.wecom.keyFile);
+
   const codeRaw = (raw.code ?? {}) as Record<string, unknown>;
   const code: CodeConfig = {
     mirrors: str(codeRaw.mirrors) ? resolveFrom(rootDir, str(codeRaw.mirrors)) : path.join(data, "mirrors"),
@@ -391,6 +459,7 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     firstRun,
     runtime,
     cronn,
+    notify,
     code,
     required,
     log: { dir: logDir, keepDays: Math.max(1, num(logRaw.keepDays, 14)) },
