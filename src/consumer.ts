@@ -3,11 +3,13 @@ import fs from "node:fs";
 import { loadConfig, type ResolvedConfig } from "./config.ts";
 import { Logger } from "./log.ts";
 import { Store, nowIso, type TaskRow } from "./store.ts";
+import { resolveFx } from "./fx.ts";
+import type { ExecContext, ExecMetrics, ExecOutcome } from "./exec.ts";
+import { renderDedupe, safeJson } from "./prompt.ts";
 import { OpenCodeRuntime } from "./runtime/opencode.ts";
 import { runProgram } from "./executors/program.ts";
 import { runAgent } from "./executors/agent.ts";
 import { consumerInfoPath } from "./doctor.ts";
-import type { ExecContext } from "./exec.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -81,12 +83,84 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
     }, Math.max(10, cfg.engine.heartbeatSeconds) * 1000);
     hb.unref?.();
 
+    const runId = store.startRun(task, task.worker);
+    let metrics: ExecMetrics | null = null;
+
+    const rootCauseOf = (text: string): string => {
+      const m = /^根因[:：]\s*(.+)$/m.exec(text ?? "");
+      return m ? (m[1] ?? "").trim().slice(0, 500) : "";
+    };
+
+    /** 收尾这次执行：有花费才取汇率，取不到不影响主流程 */
+    const recordRun = async (
+      status: "done" | "failed" | "rate_limited",
+      input: { error?: string; rootCause?: string; m?: ExecMetrics | null },
+    ): Promise<void> => {
+      const m = input.m ?? metrics;
+      let fxRate = 0;
+      let costCny = 0;
+      if (m && m.cost > 0) {
+        try {
+          const fx = await resolveFx(store);
+          fxRate = fx.rate;
+          costCny = m.cost * fx.rate;
+        } catch { /* 汇率失败不影响任务 */ }
+      }
+      store.finishRun(runId, {
+        status,
+        costUsd: m?.cost ?? 0,
+        fxRate,
+        costCny,
+        tokens: m?.tokens,
+        model: m?.model,
+        error: input.error,
+        rootCause: input.rootCause,
+      });
+    };
+
     const ctx: ExecContext = { task, cfg, log, store, runtime: runtimeFor };
+
+    /** 成功后按类型配置产下游（N10：analyze → commit）；失败只记日志，不影响主任务 */
+    const produceFollowUps = (outcome: ExecOutcome): void => {
+      const childTypes = cfg.types[task.type]?.followUps ?? [];
+      if (childTypes.length === 0) return;
+      const payload = safeJson(task.payload);
+      const base = {
+        parent_task_id: task.id,
+        analyze_task_id: task.id,
+        task_id: task.id,
+        bug_id: String(payload.id ?? ""),
+        title: task.title,
+        artifacts: outcome.artifacts,
+      };
+      for (const childName of childTypes) {
+        const child = cfg.types[childName];
+        if (!child) continue;
+        try {
+          const key = child.dedupe ? renderDedupe(child.dedupe, base) : "";
+          const r = store.produce({
+            type: childName,
+            payload: base,
+            title: `${childName} ${task.id}`.slice(0, 80),
+            dedupeKey: key,
+            dedupeScope: child.dedupeScope,
+            parentId: task.id,
+            maxAttempts: child.maxAttempts,
+          });
+          log.info(`  ${task.id} → 下游 ${r.task.id}（${childName}${r.deduped ? "，重复已挡" : ""}）`);
+        } catch (e) {
+          log.error(`${task.id} 产下游 ${childName} 失败：${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+    };
+
     try {
       const outcome = type?.executor === "agent" ? await runAgent(ctx) : await runProgram(ctx);
+      metrics = { cost: outcome.cost, tokens: outcome.tokens, model: outcome.model };
 
       if (lost) return;
       if (outcome.rateLimited) {
+        await recordRun("rate_limited", { error: outcome.result || "provider 限流（429）" });
         store.rateLimited(task.id, task.worker, outcome.result || "provider 限流（429）");
         log.warn(`${task.id} 限流，退回队列（不计 attempts）`);
         return;
@@ -100,13 +174,18 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
         sessionId: outcome.sessionId,
       });
       if (!ok) {
+        store.closeRunningRuns(task.id, "crashed", "完成时已不持有租约");
         log.warn(`${task.id} 完成时已不持有租约，结果作废`);
         return;
       }
+      produceFollowUps(outcome);
+      await recordRun("done", { rootCause: rootCauseOf(outcome.result) });
       log.info(`完成 ${task.id}（${task.type}，${outcome.artifacts.length} 个产物，$${outcome.cost.toFixed(6)}）`);
     } catch (e) {
       if (lost) return;
       const msg = e instanceof Error ? e.message : String(e);
+      const m = (e as { metrics?: ExecMetrics }).metrics ?? metrics;
+      await recordRun("failed", { error: msg, m });
       store.fail(task.id, task.worker, msg);
       log.error(`失败 ${task.id}（${task.type}）：${msg}`);
     } finally {
@@ -149,11 +228,14 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
       }
 
       while (!stopping && active.size < concurrency) {
+        // 串行类型：库里已有 running 的就不认领（跨进程可靠，不只看本进程 active）
+        const excludeTypes = cfg.engine.serialTypes.filter((t) => store.hasRunningType(t));
         const task = store.claim({
           worker: `${os.hostname()}#${process.pid}#${slot++}`,
           leaseSec: maxTimeoutSeconds(cfg) + cfg.engine.leaseMarginSeconds,
           retryGapMinutes: cfg.engine.retryGapMinutes,
           types: opts.types,
+          excludeTypes,
         });
         if (!task) break;
         log.info(`认领 ${task.id}（${task.type}${task.title ? `，${task.title}` : ""}，第 ${task.attempts} 次）`);

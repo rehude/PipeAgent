@@ -5,6 +5,8 @@ import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import type { ResolvedConfig } from "../config.ts";
 import type { Logger } from "../log.ts";
+import type { TokenUsage } from "../exec.ts";
+import { zeroTokens } from "../exec.ts";
 
 type Saved = { port: number; password: string; pid: number; at: string; workdir: string; configHash: string };
 
@@ -21,7 +23,16 @@ export type RunResult = {
   outcome: string;
   text: string;
   cost: number;
+  tokens: TokenUsage;
+  model: string;
   messages: ChatMessage[];
+};
+
+export type SessionInfo = {
+  outcome: string;
+  cost: number;
+  tokens: TokenUsage;
+  model: string;
 };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -61,7 +72,7 @@ export function terminatePid(pid: number | undefined): void {
   if (!pid) return;
   try {
     if (process.platform === "win32") {
-      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 15_000 });
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 15_000, windowsHide: true });
     } else {
       process.kill(pid, "SIGTERM");
     }
@@ -355,11 +366,39 @@ export class OpenCodeRuntime {
     await this.call("POST", `/api/session/${sessionId}/prompt`, { text }, 90_000);
   }
 
-  async session(sessionId: string): Promise<{ outcome: string; cost: number }> {
-    const res = await this.call<{ data?: { outcome?: string; cost?: number } }>(
-      "GET", `/api/session/${sessionId}`, undefined, 20_000,
-    );
-    return { outcome: res.data?.outcome ?? "", cost: res.data?.cost ?? 0 };
+  private normalizeTokens(raw: unknown): TokenUsage {
+    const t = (raw ?? {}) as {
+      input?: number; output?: number; reasoning?: number;
+      cache?: { read?: number; write?: number };
+    };
+    const n = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    return {
+      input: n(t.input),
+      output: n(t.output),
+      reasoning: n(t.reasoning),
+      cacheRead: n(t.cache?.read),
+      cacheWrite: n(t.cache?.write),
+    };
+  }
+
+  async session(sessionId: string): Promise<SessionInfo> {
+    const res = await this.call<{
+      data?: {
+        outcome?: string;
+        cost?: number;
+        tokens?: unknown;
+        model?: { providerID?: string; id?: string };
+      };
+    }>("GET", `/api/session/${sessionId}`, undefined, 20_000);
+    const d = res.data ?? {};
+    const providerID = d.model?.providerID ?? "";
+    const id = d.model?.id ?? "";
+    return {
+      outcome: d.outcome ?? "",
+      cost: d.cost ?? 0,
+      tokens: this.normalizeTokens(d.tokens),
+      model: providerID && id ? `${providerID}/${id}` : "",
+    };
   }
 
   async messages(sessionId: string): Promise<ChatMessage[]> {
@@ -404,7 +443,7 @@ export class OpenCodeRuntime {
     let stable = 0;
     while (Date.now() - t0 < timeoutMs) {
       await sleep(pollMs);
-      let s: { outcome: string; cost: number };
+      let s: { outcome: string; cost: number; tokens: TokenUsage; model: string };
       try {
         s = await this.session(sessionId);
       } catch (e) {
@@ -432,7 +471,16 @@ export class OpenCodeRuntime {
 
     if (!outcome) {
       await this.interrupt(sessionId);
-      return { status: "timeout", outcome: "", text: "", cost: 0, messages: [] };
+      let cost = 0;
+      let tokens = zeroTokens();
+      let model = "";
+      try {
+        const s = await this.session(sessionId);
+        cost = s.cost;
+        tokens = s.tokens;
+        model = s.model;
+      } catch { /* 读不到就记 0，至少不丢这条 run */ }
+      return { status: "timeout", outcome: "", text: "", cost, tokens, model, messages: [] };
     }
 
     await sleep(1000);
@@ -451,7 +499,7 @@ export class OpenCodeRuntime {
 
     return {
       status: outcome === "succeeded" ? "ok" : "failed",
-      outcome, text, cost: s.cost, messages,
+      outcome, text, cost: s.cost, tokens: s.tokens, model: s.model, messages,
     };
   }
 

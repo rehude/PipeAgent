@@ -21,6 +21,13 @@ export type SourceConfig = {
   enabled: boolean;
 };
 
+export type ArtifactConfig = {
+  /** 必须存在且本次新建/更新的文件（相对 workspace，支持 {{payload 字段}} 模板） */
+  require: string[];
+  /** 快照范围（目录）；空则由 require 的父目录推导 */
+  watch: string[];
+};
+
 export type TypeConfig = {
   executor: ExecutorKind;
   /** program 执行器：入口文件（相对配置文件所在目录） */
@@ -35,7 +42,16 @@ export type TypeConfig = {
   dedupe: string;
   /** active = 仅未结束任务占键；ever = 已完成的任务也占键（同输入不重复分析） */
   dedupeScope: DedupeScope;
-  /** 必须产生文件：执行完工作区没有任何新增/修改文件就判失败 */
+  /** 产物校验（09 方案 N1）；空 = 不校验 */
+  artifacts: ArtifactConfig;
+  /** 成功后自动产出的下游任务类型（N10：analyze → commit） */
+  followUps: string[];
+  /** 提交任务：允许提交的目录（相对 workspace） */
+  commitPaths: string[];
+  /** push 任务：远端与分支（显式配置，不猜当前分支） */
+  remote: string;
+  branch: string;
+  /** @deprecated 用 artifacts.require 代替；true = 工作区任一文件变化即算有产物 */
   requireArtifacts: boolean;
   enabled: boolean;
 };
@@ -50,6 +66,8 @@ export type EngineConfig = {
   leaseRecoverySeconds: number;
   maxAttempts: number;
   eventKeepDays: number;
+  /** 同类型同时只跑一条（如 commit / push） */
+  serialTypes: string[];
 };
 
 export type RuntimeConfig = {
@@ -64,6 +82,23 @@ export type CronnConfig = {
   config: string;
   /** cronn 的 API 地址，用于查 job 启停状态；空 = 不查 */
   api: string;
+};
+
+export type NotifyEventConfig = { enabled: boolean; types: string[] };
+
+export type NotifyConfig = {
+  enabled: boolean;
+  /** 事件 → 是否推送 + 只推送哪些任务类型 */
+  events: Record<string, NotifyEventConfig>;
+  channels: string[];
+  wecom: { keyFile: string; mention: string[] };
+  console: { enabled: boolean };
+  policy: {
+    sameBugPerDay: boolean;
+    windowHours: number;
+    mergeCommitIntoDone: boolean;
+    mergeWindowMinutes: number;
+  };
 };
 
 export type CodeConfig = {
@@ -89,6 +124,7 @@ export type ResolvedConfig = {
   firstRun: { mode: "since" | "all" | "none"; sinceDays: number };
   runtime: RuntimeConfig;
   cronn: CronnConfig;
+  notify: NotifyConfig;
   code: CodeConfig;
   /** 必须存在的项：`consume` 或 `produce <type>` */
   required: string[];
@@ -106,6 +142,7 @@ const ENGINE_DEFAULTS: EngineConfig = {
   leaseRecoverySeconds: 30,
   maxAttempts: 3,
   eventKeepDays: 30,
+  serialTypes: [],
 };
 
 function expandPath(p: string): string {
@@ -245,6 +282,74 @@ function parseSkipStatus(v: unknown, sourceId: string): string[] {
   return out;
 }
 
+function parseArtifacts(v: unknown, typeName: string): ArtifactConfig {
+  if (v === undefined) return { require: [], watch: [] };
+  if (!isPlainObject(v)) throw new Error(`types.${typeName}.artifacts 必须是对象`);
+  const read = (key: "require" | "watch"): string[] => {
+    const raw = v[key];
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) throw new Error(`types.${typeName}.artifacts.${key} 必须是字符串数组`);
+    return raw.map((item) => {
+      if (typeof item !== "string" || !item.trim()) {
+        throw new Error(`types.${typeName}.artifacts.${key} 里有非法项：${String(item)}`);
+      }
+      return item.trim();
+    });
+  };
+  const out = { require: read("require"), watch: read("watch") };
+  if (out.require.length === 0 && out.watch.length === 0) {
+    throw new Error(`types.${typeName}.artifacts 是空的：require 与 watch 至少写一个`);
+  }
+  return out;
+}
+
+const NOTIFY_EVENT_DEFAULTS: Record<string, NotifyEventConfig> = {
+  done: { enabled: true, types: ["analyze"] },
+  failedFirst: { enabled: true, types: ["analyze"] },
+  failedFinal: { enabled: true, types: ["*"] },
+  report: { enabled: true, types: ["report"] },
+  committed: { enabled: false, types: ["commit"] },
+};
+
+function parseNotify(raw: unknown): NotifyConfig {
+  const r = isPlainObject(raw) ? raw : {};
+  const rawEvents = isPlainObject(r.events) ? r.events : {};
+  const events: Record<string, NotifyEventConfig> = {};
+  for (const [key, def] of Object.entries(NOTIFY_EVENT_DEFAULTS)) {
+    const v = rawEvents[key];
+    if (v === undefined) {
+      events[key] = { enabled: def.enabled, types: [...def.types] };
+      continue;
+    }
+    if (!isPlainObject(v)) throw new Error(`notify.events.${key} 必须是对象`);
+    let types = [...def.types];
+    if (v.types !== undefined) {
+      if (!Array.isArray(v.types)) throw new Error(`notify.events.${key}.types 必须是字符串数组`);
+      types = v.types.map((x) => String(x));
+    }
+    events[key] = { enabled: v.enabled !== false, types };
+  }
+  const wecom = isPlainObject(r.wecom) ? r.wecom : {};
+  const consoleRaw = isPlainObject(r.console) ? r.console : {};
+  const policyRaw = isPlainObject(r.policy) ? r.policy : {};
+  return {
+    enabled: r.enabled !== false,
+    events,
+    channels: Array.isArray(r.channels) ? r.channels.map(String) : ["wecom"],
+    wecom: {
+      keyFile: str(wecom.keyFile, "%LOCALAPPDATA%/tapd-bug-bot/notify.json"),
+      mention: Array.isArray(wecom.mention) ? wecom.mention.map(String) : [],
+    },
+    console: { enabled: consoleRaw.enabled === true },
+    policy: {
+      sameBugPerDay: policyRaw.sameBugPerDay !== false,
+      windowHours: Math.max(1, num(policyRaw.windowHours, 48)),
+      mergeCommitIntoDone: policyRaw.mergeCommitIntoDone !== false,
+      mergeWindowMinutes: Math.max(1, num(policyRaw.mergeWindowMinutes, 15)),
+    },
+  };
+}
+
 function parseFirstRun(v: unknown): { mode: "since" | "all" | "none"; sinceDays: number } {  const raw = (v ?? {}) as Record<string, unknown>;
   const mode = str(raw.mode, "since");
   if (mode !== "since" && mode !== "all" && mode !== "none") {
@@ -278,6 +383,9 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     leaseRecoverySeconds: Math.max(0, num(engineRaw.leaseRecoverySeconds, ENGINE_DEFAULTS.leaseRecoverySeconds)),
     maxAttempts: Math.max(1, num(engineRaw.maxAttempts, ENGINE_DEFAULTS.maxAttempts)),
     eventKeepDays: Math.max(1, num(engineRaw.eventKeepDays, ENGINE_DEFAULTS.eventKeepDays)),
+    serialTypes: Array.isArray(engineRaw.serialTypes)
+      ? engineRaw.serialTypes.map((x) => String(x)).filter(Boolean)
+      : [],
   };
 
   const runtimeRaw = (raw.runtime ?? {}) as Record<string, unknown>;
@@ -307,6 +415,11 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
       maxAttempts: Math.max(1, num(t.maxAttempts, engine.maxAttempts)),
       dedupe: str(t.dedupe),
       dedupeScope: parseDedupeScope(t.dedupeScope, name),
+      artifacts: parseArtifacts(t.artifacts, name),
+      followUps: Array.isArray(t.followUps) ? t.followUps.map((x) => String(x)).filter(Boolean) : [],
+      commitPaths: Array.isArray(t.commitPaths) ? t.commitPaths.map((x) => String(x)).filter(Boolean) : [],
+      remote: str(t.remote),
+      branch: str(t.branch),
       requireArtifacts: t.requireArtifacts === true,
       enabled: t.enabled !== false,
     };
@@ -320,6 +433,15 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
   }
   if (Object.keys(types).length === 0) throw new Error(`配置里 types 不能为空：${configPath}`);
 
+  for (const [name, t] of Object.entries(types)) {
+    for (const child of t.followUps) {
+      if (!types[child]) throw new Error(`types.${name}.followUps 指向未注册类型：${child}`);
+    }
+  }
+  for (const s of engine.serialTypes) {
+    if (!types[s]) throw new Error(`engine.serialTypes 指向未注册类型：${s}`);
+  }
+
   const sources = parseSources(raw.sources);
   const firstRun = parseFirstRun(raw.firstRun);
 
@@ -332,6 +454,9 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     config: cronnConfigRaw ? resolveFrom(rootDir, cronnConfigRaw) : "",
     api: str(cronnRaw.api),
   };
+
+  const notify = parseNotify(raw.notify);
+  notify.wecom.keyFile = expandPath(notify.wecom.keyFile);
 
   const codeRaw = (raw.code ?? {}) as Record<string, unknown>;
   const code: CodeConfig = {
@@ -360,6 +485,7 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     firstRun,
     runtime,
     cronn,
+    notify,
     code,
     required,
     log: { dir: logDir, keepDays: Math.max(1, num(logRaw.keepDays, 14)) },

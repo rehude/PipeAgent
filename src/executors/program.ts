@@ -4,6 +4,7 @@ import type { ExecContext, ExecOutcome, ProgramFn, ProgramResult } from "../exec
 import { clip, emptyOutcome } from "../exec.ts";
 import { safeJson } from "../prompt.ts";
 import { renderDedupe } from "../prompt.ts";
+import { buildArtifactSpec, missingRequiredForProgram } from "../artifacts.ts";
 
 /**
  * program 执行器：加载入口文件，调用 default（或 run），带超时。
@@ -32,6 +33,7 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
     dedupe?: string;
     runAt?: string;
     priority?: number;
+    parentId?: string;
   }): { id: string; deduped: boolean } => {
     const childType = cfg.types[input.type];
     if (!childType) throw new Error(`produce 的任务类型未注册：${input.type}`);
@@ -45,7 +47,7 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
       dedupeScope: childType.dedupeScope,
       runAt: input.runAt,
       priority: input.priority,
-      parentId: task.id,
+      parentId: input.parentId ?? task.id,
       maxAttempts: childType.maxAttempts,
     });
     log.info(`  ${task.id} → 产出 ${r.task.id}（${input.type}${r.deduped ? "，重复已挡" : ""}）`);
@@ -54,6 +56,7 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
 
   const work = Promise.resolve(fn({
     task,
+    typeConfig: type,
     payload,
     title: task.title,
     workspace: cfg.workspace,
@@ -61,6 +64,7 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
     code: cfg.code,
     sources: cfg.sources,
     firstRun: cfg.firstRun,
+    notify: cfg.notify,
     meta: { get: (k: string) => store.getMeta(k), set: (k: string, v: string) => store.setMeta(k, v) },
     produce,
     log: (msg: string) => log.info(`  ${task.id} ${msg}`),
@@ -88,6 +92,14 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
     out.artifacts = Array.isArray(raw.artifacts) ? raw.artifacts.map(String) : [];
     out.retryable = raw.retryable !== false;
     out.rateLimited = raw.rateLimited === true;
+  }
+
+  const spec = buildArtifactSpec(type, task, cfg);
+  if (spec && spec.require.length > 0) {
+    const missing = missingRequiredForProgram(cfg.workspace, spec.require, out.artifacts, task.started_at);
+    if (missing.length > 0) {
+      throw new Error(`缺少产物：${missing.join("、")}（返回值与磁盘上都没有本次新建/更新的文件）`);
+    }
   }
   return out;
 }

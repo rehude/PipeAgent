@@ -44,7 +44,14 @@ async function fakeServer(): Promise<{ base: string; close: () => Promise<void> 
     if (url === "/api/session/ses_fake") {
       sessionPolls++;
       // 第一次还没 outcome，之后成功
-      return send({ data: { outcome: sessionPolls <= 1 ? "" : "succeeded", cost: 0.0123 } });
+      return send({
+        data: {
+          outcome: sessionPolls <= 1 ? "" : "succeeded",
+          cost: 0.0123,
+          tokens: { input: 11, output: 22, reasoning: 3, cache: { read: 44, write: 0 } },
+          model: { providerID: "deepseek", id: "deepseek-flash" },
+        },
+      });
     }
     res.writeHead(404);
     res.end();
@@ -69,12 +76,21 @@ function fakeCfg(root: string): ResolvedConfig {
     engine: {
       concurrency: 1, pollSeconds: 1, leaseMarginSeconds: 300, heartbeatSeconds: 60,
       retryGapMinutes: 0, leaseRecoverySeconds: 0, maxAttempts: 3, eventKeepDays: 7,
+      serialTypes: [],
     },
     types: {},
     sources: [],
     firstRun: { mode: "since", sinceDays: 7 },
     runtime: { kind: "opencode", port: 1, model: "deepseek/deepseek-flash", permissions: "opencode.json" },
     cronn: { config: "", api: "" },
+    notify: {
+      enabled: false,
+      events: {},
+      channels: [],
+      wecom: { keyFile: "", mention: [] },
+      console: { enabled: false },
+      policy: { sameBugPerDay: false, windowHours: 48, mergeCommitIntoDone: true, mergeWindowMinutes: 15 },
+    },
     code: { mirrors: path.join(root, "mirrors"), repos: path.join(root, "repos.json") },
     required: [],
     log: { dir: path.join(root, "logs"), keepDays: 1 },
@@ -104,6 +120,9 @@ test("waitForResult：等空闲且连续两次确认后才收尾，取最后一�
   assert.equal(result.status, "ok");
   assert.equal(result.text, "DOC=/tmp/demo.md");
   assert.equal(result.cost, 0.0123);
+  assert.equal(result.tokens.input, 11);
+  assert.equal(result.tokens.cacheRead, 44);
+  assert.equal(result.model, "deepseek/deepseek-flash");
   await fake.close();
 });
 

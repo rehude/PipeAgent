@@ -29,6 +29,9 @@ function scalar(v: unknown): string {
 
 export function taskVars(task: TaskRow, cfg: ResolvedConfig): Vars {
   const payload = safeJson(task.payload);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
   const vars: Vars = {
     task_id: task.id,
     type: task.type,
@@ -36,7 +39,8 @@ export function taskVars(task: TaskRow, cfg: ResolvedConfig): Vars {
     payload_json: JSON.stringify(payload, null, 2),
     workspace: cfg.workspace,
     data: cfg.data,
-    today: new Date().toISOString().slice(0, 10),
+    today: now.toISOString().slice(0, 10),
+    date,
     parent_id: task.parent_id,
   };
   for (const [k, v] of Object.entries(payload)) vars[k] = scalar(v);

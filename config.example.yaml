@@ -16,6 +16,7 @@ engine:
   leaseRecoverySeconds: 30     # 租约过期（崩溃/被 kill）后多久重新排队
   maxAttempts: 3
   eventKeepDays: 30
+  serialTypes: [commit]          # 同类型同时只跑一条（提交必须串行）
 
 # 数据源：一个 source 一条查询；某条失败不影响其它
 sources:
@@ -45,6 +46,7 @@ types:
     entry: ./jobs/scan.mjs
     timeoutSeconds: 300
     dedupe: "scan:{bucket5m}"
+    dedupeScope: ever          # 同一 5 分钟桶只产一条（cronn 重复触发也不叠）
 
   # 一条缺陷 = 一个会话；dedupeScope: ever = 同指纹分析过就不再重复
   analyze:
@@ -55,20 +57,59 @@ types:
     maxAttempts: 2
     dedupe: "analyze:{id}:{fingerprint}"
     dedupeScope: ever
-    requireArtifacts: true       # 没有新增/修改文件就判失败
+    artifacts:                   # 产物按目录校验：只认本任务写出的文档
+      require:
+        - "{{doc_dir}}/原因分析文档.md"
+      watch:
+        - "{{doc_dir}}"
+        - "{{tmp_dir}}"
+    followUps: [commit]          # 成功后自动产一条 commit 子任务（N10）
 
-  # 每天出报表：程序执行
+  # 提交：只提交本任务产物，只 commit 不 push
+  commit:
+    executor: program
+    entry: ./jobs/commit.mjs
+    timeoutSeconds: 120
+    maxAttempts: 2
+    dedupe: "commit:{analyze_task_id}"
+    dedupeScope: ever
+    commitPaths:
+      - "docs/客户bug/"
+      - "docs/需求/"
+
+  # 提交对账：补「分析 done 但没来得及产 commit」的孤儿
+  commit-reconcile:
+    executor: program
+    entry: ./jobs/commit-reconcile.mjs
+    timeoutSeconds: 120
+    dedupe: "reconcile:{bucket5m}"
+    dedupeScope: ever
+
+  # 每天出报表：程序执行（读 tasks + task_runs，推送到 notify 渠道）
   report:
     executor: program
-    entry: ./jobs/report.mjs
-    timeoutSeconds: 600
-    dedupe: "report:daily:{date}"
+    entry: ./jobs/daily-report.mjs
+    timeoutSeconds: 120
+    maxAttempts: 2
+    dedupe: "report:{slot}:{date}"
+    dedupeScope: ever
+    artifacts:
+      require: ["reports/{{slot}}-{{date}}.md"]
 
   # 镜像同步：给 gread 提供较新的只读代码
   mirror-sync:
     executor: program
     entry: ./jobs/mirror-sync.mjs
     timeoutSeconds: 900
+
+  # 通知分发：扫「完成/失败但未通知」的任务，按策略发送后回写 notifications
+  notify-drain:
+    executor: program
+    entry: ./jobs/notify-drain.mjs
+    timeoutSeconds: 120
+    maxAttempts: 2
+    dedupe: "notify:{bucket5m}"
+    dedupeScope: ever
 
 # 只有 agent 执行器会用到
 runtime:
@@ -81,6 +122,24 @@ runtime:
 code:
   mirrors: "%LOCALAPPDATA%/tapd-bug-bot/mirrors"   # 只读 bare mirror 目录
   repos: ./repos.json                              # 仓清单（name + branches）
+
+# 通知（事件 → 策略 → 渠道）；密钥仍在旧文件里，配置只写路径
+notify:
+  enabled: true
+  events:
+    done:        { enabled: true,  types: [analyze] }
+    failedFirst: { enabled: true,  types: [analyze] }
+    failedFinal: { enabled: true,  types: ["*"] }
+    report:      { enabled: true,  types: [report] }
+  channels: [wecom]
+  wecom:
+    keyFile: "%LOCALAPPDATA%/tapd-bug-bot/notify.json"
+    mention: []
+  console:
+    enabled: false               # 真渠道没配好时，用它验证策略与文案
+  policy:
+    sameBugPerDay: true
+    windowHours: 48
 
 # 与 cronn 对接（doctor 用；不填则 doctor 只做本地检查）
 cronn:

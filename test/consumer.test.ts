@@ -166,6 +166,102 @@ types:
   after.close();
 });
 
+test("task_runs：program 任务每次执行一行，成本为 0", async () => {
+  const env = setup();
+  const cfg = loadConfig(env.configPath);
+  const log = new Logger(path.join(env.data, "logs"), { quiet: true });
+
+  const producer = new Store(cfg.dbPath);
+  const p = producer.produce({ type: "scan", payload: { items: [] } });
+  producer.close();
+
+  await runConsume({ configPath: env.configPath, once: true }, log);
+
+  const after = new Store(cfg.dbPath);
+  const runs = after.runsOf(p.task.id);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0]?.status, "done");
+  assert.equal(runs[0]?.cost_usd, 0);
+  assert.equal(runs[0]?.attempt, 1);
+  after.close();
+});
+
+test("task_runs：执行失败也会落一条 failed", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-e2e-runfail-"));
+  const workspace = path.join(root, "workspace");
+  const data = path.join(root, "data");
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(path.join(root, "jobs"), { recursive: true });
+  fs.writeFileSync(path.join(root, "jobs", "boom.mjs"),
+    `export default async function boom() { throw new Error("炸了"); }\n`, "utf8");
+  const configPath = path.join(root, "config.yaml");
+  fs.writeFileSync(configPath, `
+name: t
+workspace: ${workspace.replace(/\\/g, "/")}
+data: ${data.replace(/\\/g, "/")}
+engine: { pollSeconds: 1, retryGapMinutes: 0, maxAttempts: 2 }
+types:
+  boom: { executor: program, entry: ./jobs/boom.mjs, timeoutSeconds: 10 }
+`, "utf8");
+
+  const cfg = loadConfig(configPath);
+  const log = new Logger(path.join(data, "logs"), { quiet: true });
+  const producer = new Store(cfg.dbPath);
+  const t = producer.produce({ type: "boom", payload: {} });
+  producer.close();
+
+  await runConsume({ configPath, once: true }, log);
+
+  const after = new Store(cfg.dbPath);
+  const runs = after.runsOf(t.task.id);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0]?.status, "failed");
+  assert.match(runs[0]?.error ?? "", /炸了/);
+  after.close();
+});
+
+test("followUps：成功后自动产下游任务（带 parent_id 与去重键）", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-e2e-follow-"));
+  const workspace = path.join(root, "workspace");
+  const data = path.join(root, "data");
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(path.join(root, "jobs"), { recursive: true });
+  fs.writeFileSync(path.join(root, "jobs", "up.mjs"),
+    `export default async function up() { return { result: "ok" }; }\n`, "utf8");
+  fs.writeFileSync(path.join(root, "jobs", "child.mjs"),
+    `export default async function child() { return { result: "child ok" }; }\n`, "utf8");
+  const configPath = path.join(root, "config.yaml");
+  fs.writeFileSync(configPath, `
+name: t
+workspace: ${workspace.replace(/\\/g, "/")}
+data: ${data.replace(/\\/g, "/")}
+engine: { pollSeconds: 1, retryGapMinutes: 0, maxAttempts: 3 }
+types:
+  up: { executor: program, entry: ./jobs/up.mjs, timeoutSeconds: 10, followUps: [child] }
+  child:
+    executor: program
+    entry: ./jobs/child.mjs
+    timeoutSeconds: 10
+    dedupe: "child:{task_id}"
+    dedupeScope: ever
+`, "utf8");
+
+  const cfg = loadConfig(configPath);
+  const log = new Logger(path.join(data, "logs"), { quiet: true });
+  const producer = new Store(cfg.dbPath);
+  const t = producer.produce({ type: "up", payload: {} });
+  producer.close();
+
+  await runConsume({ configPath, once: true }, log);
+
+  const after = new Store(cfg.dbPath);
+  const children = after.children(t.task.id);
+  assert.equal(children.length, 1);
+  assert.equal(children[0]?.type, "child");
+  assert.equal(children[0]?.dedupe_key, `child:${t.task.id}`);
+  after.close();
+});
+
 test("端到端：program 抛错 → failed，attempts 累加", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-e2e-err-"));
   const workspace = path.join(root, "workspace");

@@ -194,8 +194,8 @@ export async function runSource(
   }
 }
 
-/** 内容指纹：标题/状态/处理人/最后修改任一变化都会变 */
-export function fingerprint(b: Pick<Bug, "id" | "workspaceId" | "title" | "status" | "owner" | "modified">): string {
-  const raw = [b.id, b.workspaceId, b.title, b.status, b.owner, b.modified].join("|");
+/** 内容指纹：只看身份与标题。状态/处理人/最后修改的变化不再触发重分析（09 方案 N3） */
+export function fingerprint(b: Pick<Bug, "id" | "workspaceId" | "title">): string {
+  const raw = [b.id, b.workspaceId, b.title].join("|");
   return createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 16);
 }

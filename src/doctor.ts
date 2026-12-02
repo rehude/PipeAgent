@@ -107,6 +107,45 @@ export function doctorChecks(input: DoctorInput): Check[] {
         hint: "如果这台机器不跑这些类型可以忽略；要跑就先补文件",
       });
 
+  // ---- 废弃写法 ----
+  const legacy = Object.entries(cfg.types)
+    .filter(([, t]) => t.requireArtifacts)
+    .map(([name]) => name);
+  if (legacy.length > 0) {
+    checks.push({
+      level: "warn",
+      title: "产物校验写法",
+      detail: `以下类型仍用 requireArtifacts=true：${legacy.join(", ")}`,
+      hint: "改用 artifacts.require / artifacts.watch（工作区任一变化不再算产物）",
+    });
+  }
+
+  // ---- 通知 ----
+  if (!cfg.notify.enabled) {
+    checks.push({ level: "ok", title: "通知", detail: "已关闭（notify.enabled=false）" });
+  } else if (cfg.notify.channels.includes("wecom")) {
+    const keyFile = cfg.notify.wecom.keyFile;
+    let ok = false;
+    let detail = keyFile;
+    try {
+      const j = JSON.parse(fs.readFileSync(keyFile, "utf8")) as { wecom?: string };
+      ok = typeof j.wecom === "string" && j.wecom.trim().length > 0;
+      if (!ok) detail = `${keyFile} 里没有 wecom 字段`;
+    } catch (e) {
+      detail = `读不到 ${keyFile}：${e instanceof Error ? e.message : String(e)}`;
+    }
+    checks.push(ok
+      ? { level: "ok", title: "通知", detail: `渠道 ${cfg.notify.channels.join(",")}，密钥 ${keyFile}` }
+      : {
+          level: "warn",
+          title: "通知",
+          detail,
+          hint: "写 {\"wecom\":\"https://qyapi.weixin.qq.com/...\"} 到该文件；或先用 channels: [console] 验证",
+        });
+  } else {
+    checks.push({ level: "ok", title: "通知", detail: `渠道 ${cfg.notify.channels.join(",")}` });
+  }
+
   // ---- 必须项 ----
   if (cfg.required.length === 0) {
     checks.push({
