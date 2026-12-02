@@ -1,4 +1,4 @@
-import type { ResolvedConfig, SourceConfig, NotifyConfig } from "./config.ts";
+import type { ResolvedConfig, SourceConfig, NotifyConfig, TypeConfig } from "./config.ts";
 import type { Logger } from "./log.ts";
 import type { Store, TaskRow } from "./store.ts";
 import type { OpenCodeRuntime } from "./runtime/opencode.ts";
@@ -72,6 +72,8 @@ export type ProgramResult =
 
 export type ProgramFn = (ctx: {
   task: TaskRow;
+  /** 当前任务类型配置（commitPaths / remote / branch 等在 jobs 里用） */
+  typeConfig: TypeConfig;
   payload: Record<string, unknown>;
   title: string;
   workspace: string;
@@ -88,6 +90,8 @@ export type ProgramFn = (ctx: {
     dedupe?: string;
     runAt?: string;
     priority?: number;
+    /** 覆盖 parent_id（默认是当前任务） */
+    parentId?: string;
   }) => { id: string; deduped: boolean };
   log: (msg: string) => void;
 }) => Promise<ProgramResult> | ProgramResult;

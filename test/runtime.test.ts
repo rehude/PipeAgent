@@ -76,6 +76,7 @@ function fakeCfg(root: string): ResolvedConfig {
     engine: {
       concurrency: 1, pollSeconds: 1, leaseMarginSeconds: 300, heartbeatSeconds: 60,
       retryGapMinutes: 0, leaseRecoverySeconds: 0, maxAttempts: 3, eventKeepDays: 7,
+      serialTypes: [],
     },
     types: {},
     sources: [],

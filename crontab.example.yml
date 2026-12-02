@@ -29,6 +29,10 @@ jobs:
   #   spec: "*/5 * * * *"
   #   command: 'cd "D:/bugBot/pipeagent" && pipeagent produce notify-drain'
   #
+  # - name: "pipeagent 提交对账"
+  #   spec: "*/30 * * * *"
+  #   command: 'cd "D:/bugBot/pipeagent" && pipeagent produce commit-reconcile'
+  #
   # - name: "pipeagent 夜间审计"
   #   spec: "0 3 * * *"
   #   command: 'cd "D:/bugBot/pipeagent" && pipeagent produce nightly-audit'

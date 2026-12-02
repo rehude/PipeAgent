@@ -44,6 +44,13 @@ export type TypeConfig = {
   dedupeScope: DedupeScope;
   /** 产物校验（09 方案 N1）；空 = 不校验 */
   artifacts: ArtifactConfig;
+  /** 成功后自动产出的下游任务类型（N10：analyze → commit） */
+  followUps: string[];
+  /** 提交任务：允许提交的目录（相对 workspace） */
+  commitPaths: string[];
+  /** push 任务：远端与分支（显式配置，不猜当前分支） */
+  remote: string;
+  branch: string;
   /** @deprecated 用 artifacts.require 代替；true = 工作区任一文件变化即算有产物 */
   requireArtifacts: boolean;
   enabled: boolean;
@@ -59,6 +66,8 @@ export type EngineConfig = {
   leaseRecoverySeconds: number;
   maxAttempts: number;
   eventKeepDays: number;
+  /** 同类型同时只跑一条（如 commit / push） */
+  serialTypes: string[];
 };
 
 export type RuntimeConfig = {
@@ -133,6 +142,7 @@ const ENGINE_DEFAULTS: EngineConfig = {
   leaseRecoverySeconds: 30,
   maxAttempts: 3,
   eventKeepDays: 30,
+  serialTypes: [],
 };
 
 function expandPath(p: string): string {
@@ -373,6 +383,9 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     leaseRecoverySeconds: Math.max(0, num(engineRaw.leaseRecoverySeconds, ENGINE_DEFAULTS.leaseRecoverySeconds)),
     maxAttempts: Math.max(1, num(engineRaw.maxAttempts, ENGINE_DEFAULTS.maxAttempts)),
     eventKeepDays: Math.max(1, num(engineRaw.eventKeepDays, ENGINE_DEFAULTS.eventKeepDays)),
+    serialTypes: Array.isArray(engineRaw.serialTypes)
+      ? engineRaw.serialTypes.map((x) => String(x)).filter(Boolean)
+      : [],
   };
 
   const runtimeRaw = (raw.runtime ?? {}) as Record<string, unknown>;
@@ -403,6 +416,10 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
       dedupe: str(t.dedupe),
       dedupeScope: parseDedupeScope(t.dedupeScope, name),
       artifacts: parseArtifacts(t.artifacts, name),
+      followUps: Array.isArray(t.followUps) ? t.followUps.map((x) => String(x)).filter(Boolean) : [],
+      commitPaths: Array.isArray(t.commitPaths) ? t.commitPaths.map((x) => String(x)).filter(Boolean) : [],
+      remote: str(t.remote),
+      branch: str(t.branch),
       requireArtifacts: t.requireArtifacts === true,
       enabled: t.enabled !== false,
     };
@@ -415,6 +432,15 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     types[name] = type;
   }
   if (Object.keys(types).length === 0) throw new Error(`配置里 types 不能为空：${configPath}`);
+
+  for (const [name, t] of Object.entries(types)) {
+    for (const child of t.followUps) {
+      if (!types[child]) throw new Error(`types.${name}.followUps 指向未注册类型：${child}`);
+    }
+  }
+  for (const s of engine.serialTypes) {
+    if (!types[s]) throw new Error(`engine.serialTypes 指向未注册类型：${s}`);
+  }
 
   const sources = parseSources(raw.sources);
   const firstRun = parseFirstRun(raw.firstRun);

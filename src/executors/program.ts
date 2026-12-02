@@ -33,6 +33,7 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
     dedupe?: string;
     runAt?: string;
     priority?: number;
+    parentId?: string;
   }): { id: string; deduped: boolean } => {
     const childType = cfg.types[input.type];
     if (!childType) throw new Error(`produce 的任务类型未注册：${input.type}`);
@@ -46,7 +47,7 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
       dedupeScope: childType.dedupeScope,
       runAt: input.runAt,
       priority: input.priority,
-      parentId: task.id,
+      parentId: input.parentId ?? task.id,
       maxAttempts: childType.maxAttempts,
     });
     log.info(`  ${task.id} → 产出 ${r.task.id}（${input.type}${r.deduped ? "，重复已挡" : ""}）`);
@@ -55,6 +56,7 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
 
   const work = Promise.resolve(fn({
     task,
+    typeConfig: type,
     payload,
     title: task.title,
     workspace: cfg.workspace,

@@ -4,7 +4,8 @@ import { loadConfig, type ResolvedConfig } from "./config.ts";
 import { Logger } from "./log.ts";
 import { Store, nowIso, type TaskRow } from "./store.ts";
 import { resolveFx } from "./fx.ts";
-import type { ExecContext, ExecMetrics } from "./exec.ts";
+import type { ExecContext, ExecMetrics, ExecOutcome } from "./exec.ts";
+import { renderDedupe, safeJson } from "./prompt.ts";
 import { OpenCodeRuntime } from "./runtime/opencode.ts";
 import { runProgram } from "./executors/program.ts";
 import { runAgent } from "./executors/agent.ts";
@@ -118,6 +119,41 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
     };
 
     const ctx: ExecContext = { task, cfg, log, store, runtime: runtimeFor };
+
+    /** 成功后按类型配置产下游（N10：analyze → commit）；失败只记日志，不影响主任务 */
+    const produceFollowUps = (outcome: ExecOutcome): void => {
+      const childTypes = cfg.types[task.type]?.followUps ?? [];
+      if (childTypes.length === 0) return;
+      const payload = safeJson(task.payload);
+      const base = {
+        parent_task_id: task.id,
+        analyze_task_id: task.id,
+        task_id: task.id,
+        bug_id: String(payload.id ?? ""),
+        title: task.title,
+        artifacts: outcome.artifacts,
+      };
+      for (const childName of childTypes) {
+        const child = cfg.types[childName];
+        if (!child) continue;
+        try {
+          const key = child.dedupe ? renderDedupe(child.dedupe, base) : "";
+          const r = store.produce({
+            type: childName,
+            payload: base,
+            title: `${childName} ${task.id}`.slice(0, 80),
+            dedupeKey: key,
+            dedupeScope: child.dedupeScope,
+            parentId: task.id,
+            maxAttempts: child.maxAttempts,
+          });
+          log.info(`  ${task.id} → 下游 ${r.task.id}（${childName}${r.deduped ? "，重复已挡" : ""}）`);
+        } catch (e) {
+          log.error(`${task.id} 产下游 ${childName} 失败：${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+    };
+
     try {
       const outcome = type?.executor === "agent" ? await runAgent(ctx) : await runProgram(ctx);
       metrics = { cost: outcome.cost, tokens: outcome.tokens, model: outcome.model };
@@ -142,6 +178,7 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
         log.warn(`${task.id} 完成时已不持有租约，结果作废`);
         return;
       }
+      produceFollowUps(outcome);
       await recordRun("done", { rootCause: rootCauseOf(outcome.result) });
       log.info(`完成 ${task.id}（${task.type}，${outcome.artifacts.length} 个产物，$${outcome.cost.toFixed(6)}）`);
     } catch (e) {
@@ -191,11 +228,14 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
       }
 
       while (!stopping && active.size < concurrency) {
+        // 串行类型：库里已有 running 的就不认领（跨进程可靠，不只看本进程 active）
+        const excludeTypes = cfg.engine.serialTypes.filter((t) => store.hasRunningType(t));
         const task = store.claim({
           worker: `${os.hostname()}#${process.pid}#${slot++}`,
           leaseSec: maxTimeoutSeconds(cfg) + cfg.engine.leaseMarginSeconds,
           retryGapMinutes: cfg.engine.retryGapMinutes,
           types: opts.types,
+          excludeTypes,
         });
         if (!task) break;
         log.info(`认领 ${task.id}（${task.type}${task.title ? `，${task.title}` : ""}，第 ${task.attempts} 次）`);

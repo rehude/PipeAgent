@@ -73,6 +73,18 @@ test("租约过期回收：未达上限退回队列，达上限进终态", () =>
   s.close();
 });
 
+test("认领排除：excludeTypes 跳过串行类型", () => {
+  const s = new Store(tmpDb());
+  s.produce({ type: "aaa", payload: {} });
+  s.produce({ type: "bbb", payload: {} });
+  const onlyB = s.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0, excludeTypes: ["aaa"] });
+  assert.equal(onlyB?.type, "bbb");
+  assert.equal(s.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0, excludeTypes: ["aaa"] }), null);
+  const rest = s.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 });
+  assert.equal(rest?.type, "aaa");
+  s.close();
+});
+
 test("按类型认领：--type 过滤不会认领到别的类型", () => {
   const s = new Store(tmpDb());
   const a = s.produce({ type: "aaa", payload: {} });

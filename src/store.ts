@@ -416,16 +416,24 @@ export class Store {
     leaseSec: number;
     retryGapMinutes: number;
     types?: string[];
+    /** 明确排除的类型（串行类型已有任务在跑时用） */
+    excludeTypes?: string[];
   }): TaskRow | null {
     const now = nowIso();
     const leaseUntil = isoAfter(input.leaseSec);
     const retryFloor = isoAfter(-input.retryGapMinutes * 60);
 
-    let typeFilter = "";
-    const params: Array<string | number> = [];
+    const filters: string[] = [];
+    const filterParams: string[] = [];
     if (input.types && input.types.length > 0) {
-      typeFilter = ` AND type IN (${input.types.map(() => "?").join(",")})`;
+      filters.push(`type IN (${input.types.map(() => "?").join(",")})`);
+      filterParams.push(...input.types);
     }
+    if (input.excludeTypes && input.excludeTypes.length > 0) {
+      filters.push(`type NOT IN (${input.excludeTypes.map(() => "?").join(",")})`);
+      filterParams.push(...input.excludeTypes);
+    }
+    const typeFilter = filters.length > 0 ? ` AND ${filters.join(" AND ")}` : "";
 
     const sql = `
       UPDATE tasks
@@ -446,11 +454,9 @@ export class Store {
          AND (lease_until = '' OR lease_until < ?)
        RETURNING *
     `;
-    params.push(leaseUntil, input.worker, now, now, now, retryFloor);
-    if (typeFilter) params.push(...(input.types as string[]));
-    params.push(now);
-
-    const row = this.db.prepare(sql).get(...params) as TaskRow | undefined;
+    const row = this.db.prepare(sql).get(
+      leaseUntil, input.worker, now, now, now, retryFloor, ...filterParams, now,
+    ) as TaskRow | undefined;
     if (row) this.addEvent(row.id, "claimed", `worker=${input.worker} attempts=${row.attempts}`);
     return row ?? null;
   }
@@ -611,6 +617,14 @@ export class Store {
     return this.db.prepare(
       "SELECT * FROM tasks WHERE status IN ('pending','failed') ORDER BY priority DESC, created_at ASC LIMIT ?",
     ).all(limit) as unknown as TaskRow[];
+  }
+
+  /** 该类型是否有正在跑的任务（serialTypes 用；跨进程可靠） */
+  hasRunningType(type: string): boolean {
+    const row = this.db.prepare(
+      "SELECT 1 AS x FROM tasks WHERE type = ? AND status = 'running' LIMIT 1",
+    ).get(type) as { x?: number } | undefined;
+    return row !== undefined;
   }
 
   counts(): Array<{ status: string; n: number }> {
