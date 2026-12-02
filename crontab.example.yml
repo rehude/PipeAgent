@@ -22,8 +22,12 @@ jobs:
 
   # 其它任务按需添加（不加就不会跑）：
   # - name: "pipeagent 日报"
-  #   spec: "0 9 * * *"
-  #   command: 'cd "D:/bugBot/pipeagent" && pipeagent produce report'
+  #   spec: "30 9 * * *"
+  #   command: 'cd "D:/bugBot/pipeagent" && pipeagent produce report --payload slot=yesterday'
+  #
+  # - name: "pipeagent 通知分发"
+  #   spec: "*/5 * * * *"
+  #   command: 'cd "D:/bugBot/pipeagent" && pipeagent produce notify-drain'
   #
   # - name: "pipeagent 夜间审计"
   #   spec: "0 3 * * *"

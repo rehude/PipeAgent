@@ -79,6 +79,15 @@ types:
     entry: ./jobs/mirror-sync.mjs
     timeoutSeconds: 900
 
+  # 通知分发：扫「完成/失败但未通知」的任务，按策略发送后回写 notifications
+  notify-drain:
+    executor: program
+    entry: ./jobs/notify-drain.mjs
+    timeoutSeconds: 120
+    maxAttempts: 2
+    dedupe: "notify:{bucket5m}"
+    dedupeScope: ever
+
 # 只有 agent 执行器会用到
 runtime:
   kind: opencode

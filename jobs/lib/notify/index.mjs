@@ -13,9 +13,11 @@ const CHANNELS = {
   console: consoleChannel,
 };
 
+const EVENT_ALIAS = { failed_first: "failedFirst", failed_final: "failedFinal" };
+
 export function eventEnabled(notify, event, type) {
   if (!notify?.enabled) return false;
-  const evt = notify.events?.[event];
+  const evt = notify.events?.[event] ?? notify.events?.[EVENT_ALIAS[event]];
   if (!evt?.enabled) return false;
   const types = evt.types ?? [];
   return types.includes("*") || types.includes(type);
@@ -37,4 +39,11 @@ export async function sendEvent({ notify, type, event, title, markdown, log }) {
     if (!r.ok) log?.(`[notify] ${channel} 发送失败：${r.error}`);
   }
   return { skipped: false, results };
+}
+
+/** 单渠道发送（补发用）：渠道不存在返回失败，不抛 */
+export async function sendToChannel(channel, { notify, title, markdown, log }) {
+  const impl = CHANNELS[channel];
+  if (!impl) return { ok: false, error: `未知渠道：${channel}` };
+  return impl.send({ notify, title, markdown, log });
 }
