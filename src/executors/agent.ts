@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ExecContext, ExecOutcome } from "../exec.ts";
+import type { ExecContext, ExecMetrics, ExecOutcome } from "../exec.ts";
 import { clip, emptyOutcome, looksRateLimited } from "../exec.ts";
 import { renderTemplate, taskVars } from "../prompt.ts";
 import { buildArtifactSpec, changedArtifacts, missingRequired, snapshotRoots } from "../artifacts.ts";
@@ -39,10 +39,18 @@ export async function runAgent(ctx: ExecContext): Promise<ExecOutcome> {
   const out = emptyOutcome();
   out.sessionId = sessionId;
   out.cost = result.cost;
+  out.tokens = result.tokens;
+  out.model = result.model;
   out.result = clip(result.text);
 
+  const withMetrics = (message: string): Error => {
+    const err = new Error(message) as Error & { metrics?: ExecMetrics };
+    err.metrics = { cost: out.cost, tokens: out.tokens, model: out.model };
+    return err;
+  };
+
   if (result.status === "timeout") {
-    throw new Error(`会话超时（>${Math.round(type.timeoutSeconds / 60)} 分钟），已中断`);
+    throw withMetrics(`会话超时（>${Math.round(type.timeoutSeconds / 60)} 分钟），已中断`);
   }
 
   const after = snapshotRoots(roots);
@@ -51,7 +59,7 @@ export async function runAgent(ctx: ExecContext): Promise<ExecOutcome> {
   if (spec && spec.require.length > 0) {
     const missing = missingRequired(spec.require, out.artifacts);
     if (missing.length > 0) {
-      throw new Error(
+      throw withMetrics(
         `缺少产物：${missing.join("、")}（本次未新建或更新；watch 内变化 ${out.artifacts.length} 个文件）`,
       );
     }
@@ -60,7 +68,7 @@ export async function runAgent(ctx: ExecContext): Promise<ExecOutcome> {
   if (result.status === "failed") {
     out.rateLimited = looksRateLimited(`${result.outcome} ${result.text}`);
     if (!out.rateLimited) {
-      throw new Error(`会话结果失败（outcome=${result.outcome || "?"}）${result.text ? `：${clip(result.text, 200)}` : ""}`);
+      throw withMetrics(`会话结果失败（outcome=${result.outcome || "?"}）${result.text ? `：${clip(result.text, 200)}` : ""}`);
     }
   }
   return out;

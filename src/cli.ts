@@ -274,10 +274,23 @@ async function main(): Promise<number> {
         const task = store.get(id);
         if (!task) { console.error(`任务不存在：${id}`); return 1; }
         if (has(raw, "json")) {
-          console.log(JSON.stringify({ task, events: store.eventsOf(id), children: store.children(id) }, null, 2));
+          console.log(JSON.stringify({ task, runs: store.runsOf(id), events: store.eventsOf(id), children: store.children(id) }, null, 2));
           return 0;
         }
         printTask(task);
+        const runs = store.runsOf(id);
+        if (runs.length > 0) {
+          console.log(`\n执行记录（${runs.length} 次）：`);
+          for (const r of runs) {
+            const tokens = JSON.parse(r.tokens_json || "{}") as { input?: number; output?: number; reasoning?: number };
+            console.log(
+              `  #${r.attempt}  ${pad(r.status, 13)}${r.started_at} → ${r.finished_at || "-"}`
+              + `  $${Number(r.cost_usd).toFixed(6)} / ¥${Number(r.cost_cny).toFixed(4)}`
+              + `  in=${tokens.input ?? 0} out=${tokens.output ?? 0} reason=${tokens.reasoning ?? 0}`
+              + (r.error ? `  ${r.error.slice(0, 80)}` : ""),
+            );
+          }
+        }
         const children = store.children(id);
         if (children.length > 0) {
           console.log(`\n下游任务（${children.length}）：`);

@@ -144,6 +144,67 @@ test("ever：人工取消也占键，不会被巡检复活", () => {
   s.close();
 });
 
+test("task_runs：每次执行一行，序号连续、金额与 token 可逐次收尾", () => {
+  const s = new Store(tmpDb());
+  const p = s.produce({ type: "job", payload: {} });
+  const t1 = s.claim({ worker: "w1", leaseSec: 60, retryGapMinutes: 0 });
+  assert.ok(t1);
+  const r1 = s.startRun(t1, "w1");
+  assert.equal(s.finishRun(r1, { status: "failed", error: "boom" }), true);
+  assert.equal(s.finishRun(r1, { status: "done" }), false, "同一次执行不能二次收尾");
+  s.fail(t1.id, "w1", "boom");
+
+  const t2 = s.claim({ worker: "w2", leaseSec: 60, retryGapMinutes: 0 });
+  assert.ok(t2);
+  const r2 = s.startRun(t2, "w2");
+  s.finishRun(r2, {
+    status: "done",
+    costUsd: 0.5,
+    fxRate: 7.2,
+    costCny: 3.6,
+    tokens: { input: 10, output: 2, reasoning: 1, cacheRead: 100, cacheWrite: 0 },
+    model: "deepseek/deepseek-flash",
+    rootCause: "根因：测试",
+  });
+  s.complete(t2.id, "w2", { result: "ok", artifacts: [], sessionId: "" });
+
+  const runs = s.runsOf(p.task.id);
+  assert.equal(runs.length, 2);
+  assert.deepEqual(runs.map((r) => r.attempt), [1, 2]);
+  assert.equal(runs[1]?.cost_usd, 0.5);
+  assert.equal(runs[1]?.cost_cny, 3.6);
+  assert.equal(runs[1]?.root_cause, "根因：测试");
+  assert.equal(JSON.parse(runs[1]!.tokens_json).input, 10);
+  s.close();
+});
+
+test("task_runs：取消与重新认领都会收掉遗留的 running 行", () => {
+  const s = new Store(tmpDb());
+  const p = s.produce({ type: "job", payload: {} });
+  const t = s.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 });
+  assert.ok(t);
+  s.startRun(t, "w");
+  s.cancel(t.id);
+  let runs = s.runsOf(t.id);
+  assert.equal(runs[0]?.status, "cancelled");
+
+  // 重新认领前 startRun 会把上一个 running 收成 crashed
+  const s2 = new Store(s.dbPath);
+  const t2 = s2.produce({ type: "job", payload: {} });
+  const c = s2.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 });
+  assert.ok(c);
+  s2.startRun(c, "w");
+  s2.fail(c.id, "w", "x");
+  const c2 = s2.claim({ worker: "w2", leaseSec: 60, retryGapMinutes: 0 });
+  assert.ok(c2);
+  s2.startRun(c2, "w2");
+  runs = s2.runsOf(t2.task.id);
+  assert.equal(runs.length, 2);
+  assert.equal(runs[0]?.status, "crashed");
+  s2.close();
+  s.close();
+});
+
 test("手动 retry：同键已有终态行时清空本行键再重跑", () => {
   const s = new Store(tmpDb());
   const a = s.produce({ type: "job", payload: {}, dedupeKey: "k1", dedupeScope: "ever" });

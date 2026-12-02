@@ -32,6 +32,26 @@ export type TaskRow = {
 
 export type EventRow = { id: number; task_id: string; at: string; kind: string; message: string };
 
+export type RunStatus = "running" | "done" | "failed" | "rate_limited" | "cancelled" | "crashed";
+
+export type RunRow = {
+  id: number;
+  task_id: string;
+  attempt: number;
+  worker: string;
+  session_id: string;
+  model: string;
+  started_at: string;
+  finished_at: string;
+  status: RunStatus;
+  cost_usd: number;
+  fx_rate: number;
+  cost_cny: number;
+  tokens_json: string;
+  error: string;
+  root_cause: string;
+};
+
 export type ProduceInput = {
   type: string;
   payload: Record<string, unknown>;
@@ -46,6 +66,17 @@ export type ProduceInput = {
 };
 
 export type ProduceResult = { task: TaskRow; deduped: boolean };
+
+export type RunFinishInput = {
+  status: Exclude<RunStatus, "running">;
+  costUsd?: number;
+  fxRate?: number;
+  costCny?: number;
+  tokens?: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number };
+  model?: string;
+  error?: string;
+  rootCause?: string;
+};
 
 function pad(n: number): string {
   return String(n).padStart(2, "0");
@@ -274,6 +305,58 @@ export class Store {
     return Number(r.changes);
   }
 
+  // ---- task_runs（每次执行一行） -------------------------------------------
+
+  /** 认领后、执行前调用；顺手把该任务遗留的 running 行收成 crashed */
+  startRun(task: TaskRow, worker: string): number {
+    this.closeRunningRuns(task.id, "crashed", "上次执行未收尾（重新认领前清理）");
+    const next = this.db.prepare(
+      "SELECT COALESCE(MAX(attempt), 0) + 1 AS n FROM task_runs WHERE task_id = ?",
+    ).get(task.id) as { n: number };
+    const r = this.db.prepare(`
+      INSERT INTO task_runs(task_id, attempt, worker, session_id, model, started_at, status)
+      VALUES (?, ?, ?, ?, ?, ?, 'running')
+    `).run(task.id, next.n, worker, task.session_id ?? "", "", nowIso());
+    return Number(r.lastInsertRowid);
+  }
+
+  /** 收尾一次执行；只改 running 行，避免重复收尾 */
+  finishRun(runId: number, input: RunFinishInput): boolean {
+    const tokens = input.tokens
+      ?? { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
+    const r = this.db.prepare(`
+      UPDATE task_runs
+         SET status = ?, cost_usd = ?, fx_rate = ?, cost_cny = ?, tokens_json = ?,
+             model = ?, error = ?, root_cause = ?, finished_at = ?
+       WHERE id = ? AND status = 'running'
+    `).run(
+      input.status,
+      input.costUsd ?? 0,
+      input.fxRate ?? 0,
+      input.costCny ?? 0,
+      JSON.stringify(tokens),
+      input.model ?? "",
+      (input.error ?? "").slice(0, 1000),
+      (input.rootCause ?? "").slice(0, 500),
+      nowIso(),
+      runId,
+    );
+    return Number(r.changes) > 0;
+  }
+
+  closeRunningRuns(taskId: string, status: Exclude<RunStatus, "running">, error = ""): number {
+    const r = this.db.prepare(`
+      UPDATE task_runs SET status = ?, error = ?, finished_at = ?
+       WHERE task_id = ? AND status = 'running'
+    `).run(status, error.slice(0, 1000), nowIso(), taskId);
+    return Number(r.changes);
+  }
+
+  runsOf(taskId: string): RunRow[] {
+    return this.db.prepare("SELECT * FROM task_runs WHERE task_id = ? ORDER BY attempt ASC")
+      .all(taskId) as unknown as RunRow[];
+  }
+
   // ---- produce ------------------------------------------------------------
 
   private findDedupe(type: string, key: string, scope: "active" | "ever"): TaskRow | undefined {
@@ -403,6 +486,7 @@ export class Store {
     `).all(retryAt, now, now, now) as unknown as TaskRow[];
     for (const row of rows) {
       this.addEvent(row.id, "lease_expired", `worker=${row.worker || "?"} attempts=${row.attempts} → ${row.status}`);
+      this.closeRunningRuns(row.id, "crashed", "租约过期（worker 未续租）");
     }
     return rows;
   }
@@ -498,6 +582,7 @@ export class Store {
              finished_at = ?, updated_at = ?
        WHERE id = ? AND status IN ('pending','failed','running')
     `).run(now, now, id);
+    this.closeRunningRuns(id, "cancelled", "人工取消");
     const row = this.get(id);
     if (row) this.addEvent(id, "cancelled", "");
     return row;

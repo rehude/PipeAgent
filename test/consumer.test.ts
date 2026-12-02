@@ -166,6 +166,60 @@ types:
   after.close();
 });
 
+test("task_runs：program 任务每次执行一行，成本为 0", async () => {
+  const env = setup();
+  const cfg = loadConfig(env.configPath);
+  const log = new Logger(path.join(env.data, "logs"), { quiet: true });
+
+  const producer = new Store(cfg.dbPath);
+  const p = producer.produce({ type: "scan", payload: { items: [] } });
+  producer.close();
+
+  await runConsume({ configPath: env.configPath, once: true }, log);
+
+  const after = new Store(cfg.dbPath);
+  const runs = after.runsOf(p.task.id);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0]?.status, "done");
+  assert.equal(runs[0]?.cost_usd, 0);
+  assert.equal(runs[0]?.attempt, 1);
+  after.close();
+});
+
+test("task_runs：执行失败也会落一条 failed", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-e2e-runfail-"));
+  const workspace = path.join(root, "workspace");
+  const data = path.join(root, "data");
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(path.join(root, "jobs"), { recursive: true });
+  fs.writeFileSync(path.join(root, "jobs", "boom.mjs"),
+    `export default async function boom() { throw new Error("炸了"); }\n`, "utf8");
+  const configPath = path.join(root, "config.yaml");
+  fs.writeFileSync(configPath, `
+name: t
+workspace: ${workspace.replace(/\\/g, "/")}
+data: ${data.replace(/\\/g, "/")}
+engine: { pollSeconds: 1, retryGapMinutes: 0, maxAttempts: 2 }
+types:
+  boom: { executor: program, entry: ./jobs/boom.mjs, timeoutSeconds: 10 }
+`, "utf8");
+
+  const cfg = loadConfig(configPath);
+  const log = new Logger(path.join(data, "logs"), { quiet: true });
+  const producer = new Store(cfg.dbPath);
+  const t = producer.produce({ type: "boom", payload: {} });
+  producer.close();
+
+  await runConsume({ configPath, once: true }, log);
+
+  const after = new Store(cfg.dbPath);
+  const runs = after.runsOf(t.task.id);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0]?.status, "failed");
+  assert.match(runs[0]?.error ?? "", /炸了/);
+  after.close();
+});
+
 test("端到端：program 抛错 → failed，attempts 累加", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-e2e-err-"));
   const workspace = path.join(root, "workspace");

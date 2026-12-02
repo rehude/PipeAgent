@@ -3,11 +3,32 @@ import type { Logger } from "./log.ts";
 import type { Store, TaskRow } from "./store.ts";
 import type { OpenCodeRuntime } from "./runtime/opencode.ts";
 
+export type TokenUsage = {
+  input: number;
+  output: number;
+  reasoning: number;
+  cacheRead: number;
+  cacheWrite: number;
+};
+
+export function zeroTokens(): TokenUsage {
+  return { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
+}
+
+/** 一次执行的花费与用量（失败也要带回来） */
+export type ExecMetrics = {
+  cost: number;
+  tokens: TokenUsage;
+  model: string;
+};
+
 export type ExecOutcome = {
   result: string;
   artifacts: string[];
   sessionId: string;
   cost: number;
+  tokens: TokenUsage;
+  model: string;
   rateLimited: boolean;
   retryable: boolean;
 };
@@ -23,7 +44,10 @@ export type ExecContext = {
 export type Executor = (ctx: ExecContext) => Promise<ExecOutcome>;
 
 export function emptyOutcome(): ExecOutcome {
-  return { result: "", artifacts: [], sessionId: "", cost: 0, rateLimited: false, retryable: true };
+  return {
+    result: "", artifacts: [], sessionId: "", cost: 0,
+    tokens: zeroTokens(), model: "", rateLimited: false, retryable: true,
+  };
 }
 
 /** 判断一段文本是否像 provider 限流（429），这类失败不计 attempts */
