@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 本机 AI 用量取数（tokscale）—— 供 cronn/scripts/bugbot-report.mjs 复用，不单独注册任务。
+ * 本机 AI 用量取数（tokscale）—— 供日报任务复用，不单独注册任务。
  *
  * 口径（与 bugbot 报表完全对齐）：
  *   yesterday  昨天 00:00 ~ 23:59
@@ -36,7 +36,7 @@ function addDays(d, days) {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days, 0, 0, 0);
 }
 
-/** 本周一 00:00（周一为一周开始），与 bugbot-report.mjs 一致 */
+/** 本周一 00:00（周一为一周开始），与日报的周报口径一致 */
 function weekStart(now) {
   const dow = (now.getDay() + 6) % 7;
   return addDays(midnight(now), -dow);
