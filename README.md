@@ -91,8 +91,10 @@ types:
 - `program`：入口文件默认导出函数，入参是 `payload`，可以调用 `produce` 产出下游任务。
 - `agent`：一条任务一个 opencode 会话，提示词模板支持 `{{task_id}}` `{{payload_json}}` 和 payload 任意字段。
 - `dedupe`：`{payload 字段}`、`{date}`、`{bucket5m}`。
-- `dedupeScope: ever`：同样的输入分析过一次就不再产任务（靠指纹区分「同一条缺陷改了」和「没变」）。
-- `requireArtifacts: true`：必须产出文件（agent 按工作区前后差异判定，program 按返回值），否则判失败并重试（默认 false）。
+- `dedupeScope: ever`：同样的输入分析过一次就不再产任务（靠指纹区分「同一条缺陷改了」和「没变」）；成功与 failed/cancelled 终态都占键。
+- `artifacts.require / watch`：必须产出哪些文件、只扫哪些目录（路径支持 payload 字段模板）；缺产物判失败并重试。
+- `followUps: [commit]`：成功后自动产下游任务（N10 的提交链路）。
+- `requireArtifacts: true` 是旧写法（工作区任一变化即算产物），已废弃。
 
 ### TAPD 巡检（sources / firstRun）
 
@@ -198,11 +200,21 @@ required:                        # doctor 校验
 
 ---
 
-## 三条不变量
+## 五条不变量
 
 1. **同一任务不会被跑两次**：一条更新完成「选行 + 置 running + 起租约」，跨进程只有一个能拿到；崩溃后租约过期自动回收。
-2. **同一幂等键不会堆两条未结束任务**：`(type, dedupe_key)` 在 pending/running 上唯一。
+2. **同一幂等键不会堆两条任务**：`(type, dedupe_key)` 在未结束任务上唯一；`dedupeScope: ever` 时成功与所有终态（failed / cancelled）都占键。
 3. **租约 > 超时 + 余量**：租约由配置派生，不单独开放。
+4. **终态不可复生**：失败到上限、人工取消之后，巡检不会再产同键新任务；要重跑只能显式 `retry`（人工决定不被定时任务覆盖）。
+5. **产物按目录校验**：`artifacts.require/watch` 决定「哪些文件算这次任务的产物」，只扫 watch 根、只认本次新建/更新的文件；工作区别处的变化不算。
+
+---
+
+## 成本、通知与提交
+
+- **成本**：每次执行（含重试、限流、崩溃）在 `task_runs` 落一行，记美元原值、当时汇率、人民币快照、输入/输出/推理 token、模型、根因；`show <id>` 能看逐次记录。
+- **通知**：`notify-drain` 定时扫「完成 / 失败但未通知」的任务，按 `events → policy → channels` 发送并写 `notifications`；先失败再终态各推一次，`sameBugPerDay` 控制同缺陷当天频率。密钥沿用 `%LOCALAPPDATA%/tapd-bug-bot/notify.json`，配置只写路径。
+- **提交**：分析成功后 `followUps` 产一条 `commit` 任务，只提交该任务 `commitPaths` 内的产物；幂等（消息带 analyze 任务 id）、`serialTypes` 保证串行、只 commit 不 push；`commit-reconcile` 每 30 分钟补孤儿，首跑只建基线不回溯。
 
 ---
 
@@ -213,20 +225,24 @@ bin/pipeagent.mjs        跨平台入口（npm bin；Windows 的 shim 由 npm �
 src/
   cli.ts              命令入口
   config.ts           配置分层与校验
-  store.ts            SQLite：tasks / task_events / meta，认领与租约
-  consumer.ts         消费循环（并发、心跳、回收、优雅退出）
+  store.ts            SQLite：tasks / task_events / task_runs / notifications / meta，认领与租约
+  consumer.ts         消费循环（并发、心跳、回收、优雅退出、followUps、串行类型）
   exec.ts             执行器契约
   executors/
     program.ts        程序执行器（加载入口文件 + 超时）
     agent.ts          agent 执行器（一条任务一个会话）
+  artifacts.ts        产物按目录校验（逐根快照 + require 判定）
+  fx.ts               美元→人民币汇率（缓存 + 兜底）
   adapters/tapd.ts    TAPD 只读取数 + 内容指纹
   runtime/opencode.ts opencode 运行时（serve 复用 + 稳定收尾）
   prompt.ts           模板与幂等键渲染
-  workspace.ts        产物快照（只记录）
-  doctor.ts           体检（必选项 / 消费者 / cronn）
+  workspace.ts        目录快照
+  doctor.ts           体检（必选项 / 消费者 / cronn / 通知密钥）
   log.ts              日志
 tools/gread.mjs       模型读代码的唯一入口（只读 mirror，repo@sha:file:line）
-jobs/                 内置任务（scan / mirror-sync）与示例
+jobs/                 内置任务：scan / mirror-sync / daily-report / notify-drain / commit / commit-reconcile
+jobs/lib/             通知三层（notify/）与本机用量（usage.mjs）
+scripts/              一次性迁移（migrate-fingerprint.mjs）
 prompts/              提示词模板
 test/                 node:test
 ```
@@ -240,4 +256,4 @@ npm run typecheck
 npm test
 ```
 
-覆盖：认领互斥、幂等、租约回收、重试间隔、取消、端到端（program 执行器 + 下游任务）。
+覆盖：认领互斥与串行排除、幂等（含终态占键）、租约回收、重试间隔、取消、产物按目录校验、task_runs 成本、通知状态机与去重、提交白名单/幂等/复核、端到端（program 执行器 + followUps）。
