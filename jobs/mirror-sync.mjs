@@ -31,6 +31,9 @@ export default async function mirrorSync({ code, log }) {
       execFileSync("git", ["-C", mirror, "fetch", "--prune", "origin"], {
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 300_000,
+        // 必须加：本任务由无控制台的 consumer 进程执行，不隐藏的话 Windows 会给 git
+        // 新分配一个控制台，经 Windows Terminal 接管后每 30 分钟闪 4 次黑窗（每个仓一次）
+        windowsHide: true,
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_PAGER: "cat" },
       });
       ok++;
