@@ -129,21 +129,42 @@ export default async function notifyDrain({ data, notify, log }) {
   const suppressed = [];
   const handled = new Set();
 
-  // 1) 新事件：已完成 / 失败但还没有对应通知行
-  const candidates = db.prepare(`
-    SELECT * FROM tasks
-     WHERE status IN ('done','failed')
-       AND COALESCE(NULLIF(finished_at,''), updated_at) >= ?
-       AND (
-         (status='done' AND NOT EXISTS (
-            SELECT 1 FROM notifications n WHERE n.task_id = tasks.id AND n.event='done'))
-         OR (status='failed' AND NOT EXISTS (
-            SELECT 1 FROM notifications n WHERE n.task_id = tasks.id
-              AND n.event IN ('failed_first','failed_final')))
-       )
-     ORDER BY updated_at ASC
-     LIMIT 50
-  `).all(windowStart);
+  // 1) 新事件：按「事件允许的类型」分别取候选，避免被大量 scan 占满 limit
+  const EVENT_CFG_KEY = { failed_first: "failedFirst", failed_final: "failedFinal" };
+  const typeFilterFor = (events) => {
+    const types = new Set();
+    let all = false;
+    for (const e of events) {
+      const cfgEvt = notify.events?.[e] ?? notify.events?.[EVENT_CFG_KEY[e]];
+      for (const t of cfgEvt?.types ?? []) {
+        if (t === "*") all = true;
+        else types.add(t);
+      }
+    }
+    if (all || types.size === 0) return { sql: "1=1", params: [] };
+    return { sql: `type IN (${[...types].map(() => "?").join(",")})`, params: [...types] };
+  };
+
+  const fetchCandidates = (status, events) => {
+    const tf = typeFilterFor(events);
+    const notExists = events.map((e) => "?").join(",");
+    return db.prepare(`
+      SELECT * FROM tasks
+       WHERE status = ? AND ${tf.sql}
+         AND COALESCE(NULLIF(finished_at,''), updated_at) >= ?
+         AND NOT EXISTS (
+           SELECT 1 FROM notifications n
+            WHERE n.task_id = tasks.id AND n.event IN (${notExists})
+         )
+       ORDER BY updated_at ASC
+       LIMIT 50
+    `).all(status, ...tf.params, windowStart, ...events);
+  };
+
+  const candidates = [
+    ...fetchCandidates("done", ["done"]),
+    ...fetchCandidates("failed", ["failed_first", "failed_final"]),
+  ];
 
   for (const t of candidates) {
     const event = eventFor(t);

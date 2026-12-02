@@ -123,6 +123,23 @@ test("notify-drain：同一缺陷同一天只提醒一次（sameBugPerDay）", a
   void p;
 });
 
+test("notify-drain：大量 scan 不挤占 analyze 的通知名额", async () => {
+  const { data, store } = setup();
+  for (let i = 0; i < 60; i++) {
+    const p = store.produce({ type: "scan", payload: { i } });
+    const t = store.claim({ worker: `w${i}`, leaseSec: 60, retryGapMinutes: 0 })!;
+    store.complete(t.id, t.worker, { result: "ok", artifacts: [], sessionId: "" });
+    void p;
+  }
+  doneAnalyze(store);
+  store.close();
+
+  const logs: string[] = [];
+  const r = await notifyDrain({ data, notify: notifyOf(), log: (m: string) => { logs.push(m); } });
+  assert.match(r.result, /发出 1 条/);
+  assert.match(logs.join("\n"), /根因：缓存没清/);
+});
+
 test("notify-drain：陈旧 sending 会被重入并补发", async () => {
   const { data, store } = setup();
   const task = doneAnalyze(store);
