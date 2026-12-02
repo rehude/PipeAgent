@@ -17,6 +17,9 @@ function git(workspace, args) {
     cwd: workspace,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    // 必须加：提交任务同样由无控制台的 consumer 执行，不隐藏的话 Windows 会给每次
+    // git 调用新分配控制台，一个 commit 任务要连调 5~7 次 git，会连闪好几次黑窗
+    windowsHide: true,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_PAGER: "cat" },
   }).trim();
 }
