@@ -30,6 +30,8 @@ export type ArtifactConfig = {
 
 export type TypeConfig = {
   executor: ExecutorKind;
+  /** 并发分组：缺省取 executor（agent / program）；多渠道时按组限流，组名必须在 engine.pools 里有对应额度 */
+  group: string;
   /** program 执行器：入口文件（相对配置文件所在目录） */
   entry: string;
   /** agent 执行器：提示词模板（相对配置文件所在目录） */
@@ -68,6 +70,10 @@ export type EngineConfig = {
   eventKeepDays: number;
   /** 同类型同时只跑一条（如 commit / push） */
   serialTypes: string[];
+  /** 分组池：组名 → 并发上限；未写 agent / program 时取缺省（concurrency / 1） */
+  pools: Record<string, number>;
+  /** 所有池合计并发上限；0 = 不限 */
+  maxTotalConcurrency: number;
 };
 
 export type RuntimeConfig = {
@@ -143,6 +149,8 @@ const ENGINE_DEFAULTS: EngineConfig = {
   maxAttempts: 3,
   eventKeepDays: 30,
   serialTypes: [],
+  pools: {},
+  maxTotalConcurrency: 0,
 };
 
 function expandPath(p: string): string {
@@ -282,6 +290,21 @@ function parseSkipStatus(v: unknown, sourceId: string): string[] {
   return out;
 }
 
+/** engine.pools：组名 → 并发上限（>=1 的整数） */
+function parsePools(v: unknown): Record<string, number> {
+  if (v === undefined) return {};
+  if (!isPlainObject(v)) throw new Error("engine.pools 必须是对象：{ agent: 2, program: 1 }");
+  const out: Record<string, number> = {};
+  for (const [name, raw] of Object.entries(v)) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 1) {
+      throw new Error(`engine.pools.${name} 必须是 >=1 的数字，当前是：${String(raw)}`);
+    }
+    out[name] = Math.floor(n);
+  }
+  return out;
+}
+
 function parseArtifacts(v: unknown, typeName: string): ArtifactConfig {
   if (v === undefined) return { require: [], watch: [] };
   if (!isPlainObject(v)) throw new Error(`types.${typeName}.artifacts 必须是对象`);
@@ -386,6 +409,8 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     serialTypes: Array.isArray(engineRaw.serialTypes)
       ? engineRaw.serialTypes.map((x) => String(x)).filter(Boolean)
       : [],
+    pools: parsePools(engineRaw.pools),
+    maxTotalConcurrency: Math.max(0, Math.floor(num(engineRaw.maxTotalConcurrency, 0))),
   };
 
   const runtimeRaw = (raw.runtime ?? {}) as Record<string, unknown>;
@@ -408,6 +433,7 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     }
     const type: TypeConfig = {
       executor,
+      group: str(t.group),
       entry: str(t.entry),
       prompt: str(t.prompt),
       model: str(t.model),
@@ -436,6 +462,16 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
   for (const [name, t] of Object.entries(types)) {
     for (const child of t.followUps) {
       if (!types[child]) throw new Error(`types.${name}.followUps 指向未注册类型：${child}`);
+    }
+  }
+  // 分组自检：自定义 group 必须有对应额度，否则任务永远认领不到（比静默饿死好）
+  const knownPools = new Set<string>([...Object.keys(engine.pools), "agent", "program"]);
+  for (const [name, t] of Object.entries(types)) {
+    const g = t.group || t.executor;
+    if (!knownPools.has(g)) {
+      throw new Error(
+        `types.${name}.group=${g} 没有对应的 engine.pools.${g}：新增渠道分组时，组名和额度要成对配置`,
+      );
     }
   }
   for (const s of engine.serialTypes) {
@@ -502,4 +538,30 @@ export function typeOf(cfg: ResolvedConfig, name: string): TypeConfig {
   }
   if (!t.enabled) throw new Error(`任务类型已停用：${name}（types.${name}.enabled=false）`);
   return t;
+}
+
+/** 任务类型所属并发组：显式 group 优先，否则按执行器（agent / program） */
+export function groupOfType(cfg: ResolvedConfig, name: string): string {
+  const t = cfg.types[name];
+  if (!t) return "";
+  return t.group || t.executor;
+}
+
+/**
+ * 生效的池额度：显式 engine.pools 优先；agent / program 未写时取缺省。
+ * agent 缺省 = engine.concurrency（兼容旧配置），program 缺省 = 1。
+ */
+export function resolvePools(cfg: ResolvedConfig): Record<string, number> {
+  const out: Record<string, number> = { ...cfg.engine.pools };
+  if (out.agent === undefined) out.agent = Math.max(1, cfg.engine.concurrency);
+  if (out.program === undefined) out.program = 1;
+  return out;
+}
+
+/** 某组下可被消费的类型（受 --type 过滤）；空数组表示「没有要跑的类型」 */
+export function typesOfGroup(cfg: ResolvedConfig, group: string, only?: string[]): string[] {
+  return Object.entries(cfg.types)
+    .filter(([name, t]) => t.enabled && (t.group || t.executor) === group
+      && (only === undefined || only.includes(name)))
+    .map(([name]) => name);
 }

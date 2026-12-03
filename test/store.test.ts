@@ -350,3 +350,33 @@ test("手动 retry：同键任务在队列里时拒绝", () => {
   assert.match(r.reason, new RegExp(b.task.id));
   s.close();
 });
+
+test("claimById：按 id 认领 pending / failed，running 与终态不可抢", () => {
+  const s = new Store(tmpDb());
+  const a = s.produce({ type: "job", payload: { n: 1 } });
+  const b = s.produce({ type: "job", payload: { n: 2 } });
+
+  const claimed = s.claimById(a.task.id, { worker: "w1", leaseSec: 60 });
+  assert.equal(claimed?.id, a.task.id);
+  assert.equal(claimed?.attempts, 1);
+  assert.equal(claimed?.status, "running");
+
+  // 已被 w1 持有：另一个 worker 抢不到
+  assert.equal(s.claimById(a.task.id, { worker: "w2", leaseSec: 60 }), null);
+
+  // failed 可以按 id 直接重跑（人工 run）
+  const claimedB = s.claim({ worker: "w1", leaseSec: 60, retryGapMinutes: 0 });
+  assert.equal(claimedB?.id, b.task.id);
+  s.fail(b.task.id, "w1", "炸了");
+  const retry = s.claimById(b.task.id, { worker: "w2", leaseSec: 60 });
+  assert.equal(retry?.id, b.task.id, "failed 可按 id 直接认领");
+  assert.equal(retry?.attempts, 2);
+
+  // running 不可抢；终态不可认领
+  assert.equal(s.claimById(a.task.id, { worker: "w3", leaseSec: 60 }), null, "running 不可抢");
+  s.complete(b.task.id, "w2", { result: "ok", artifacts: [], sessionId: "" });
+  assert.equal(s.claimById(b.task.id, { worker: "w4", leaseSec: 60 }), null, "done 不可认领");
+  s.cancel(a.task.id);
+  assert.equal(s.claimById(a.task.id, { worker: "w5", leaseSec: 60 }), null, "cancelled 不可认领");
+  s.close();
+});

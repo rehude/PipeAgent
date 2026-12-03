@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { OpenCodeRuntime } from "../src/runtime/opencode.ts";
+import { OpenCodeRuntime, interruptBySavedServer } from "../src/runtime/opencode.ts";
 import type { ResolvedConfig } from "../src/config.ts";
 import { Logger } from "../src/log.ts";
 
@@ -76,7 +76,7 @@ function fakeCfg(root: string): ResolvedConfig {
     engine: {
       concurrency: 1, pollSeconds: 1, leaseMarginSeconds: 300, heartbeatSeconds: 60,
       retryGapMinutes: 0, leaseRecoverySeconds: 0, maxAttempts: 3, eventKeepDays: 7,
-      serialTypes: [],
+      serialTypes: [], pools: {}, maxTotalConcurrency: 0,
     },
     types: {},
     sources: [],
@@ -159,4 +159,33 @@ test("waitForResult：超时会中断并返回 timeout", async () => {
   assert.equal(interrupted, true);
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await sleep(10);
+});
+
+test("interruptBySavedServer：按 server.json 直接中断会话，不启动服务", async () => {
+  let hit = "";
+  const server = http.createServer((req, res) => {
+    if (req.url?.endsWith("/interrupt")) {
+      hit = req.url;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-interrupt-"));
+  const cfg = fakeCfg(root);
+  fs.mkdirSync(cfg.data, { recursive: true });
+  fs.writeFileSync(path.join(cfg.data, "opencode-server.json"), JSON.stringify({
+    port, password: "pw", pid: 1, at: "", workdir: root, configHash: "x",
+  }), "utf8");
+
+  const ok = await interruptBySavedServer(cfg, "ses_1");
+  assert.equal(ok, true, "应按 server.json 找到服务并中断成功");
+  assert.equal(hit, "/api/session/ses_1/interrupt");
+  await new Promise<void>((resolve) => server.close(() => resolve()));
 });

@@ -48,6 +48,7 @@ engine:
   pollSeconds: 1
   retryGapMinutes: 0
   maxAttempts: 3
+  pools: { program: 4 }        # 本用例的 analyze 是 program 执行器，需要 2 条并行
 types:
   scan:
     executor: program

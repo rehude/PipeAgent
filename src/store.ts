@@ -461,6 +461,28 @@ export class Store {
     return row ?? null;
   }
 
+  /**
+   * 按 id 直接认领（`run` / `run-one` 用）：忽略 run_at，只看是否可跑。
+   * 与 claim 一样是原子更新，谁先拿到谁执行。
+   */
+  claimById(id: string, input: { worker: string; leaseSec: number }): TaskRow | null {
+    const now = nowIso();
+    const leaseUntil = isoAfter(input.leaseSec);
+    const row = this.db.prepare(`
+      UPDATE tasks
+         SET status = 'running',
+             attempts = attempts + 1,
+             lease_until = ?,
+             worker = ?,
+             started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END,
+             updated_at = ?
+       WHERE id = ? AND status IN ('pending', 'failed') AND (lease_until = '' OR lease_until < ?)
+       RETURNING *
+    `).get(leaseUntil, input.worker, now, now, id, now) as TaskRow | undefined;
+    if (row) this.addEvent(row.id, "claimed", `worker=${row.worker} attempts=${row.attempts} byId`);
+    return row ?? null;
+  }
+
   heartbeat(id: string, worker: string, leaseSec: number): boolean {
     const r = this.db.prepare(
       "UPDATE tasks SET lease_until = ?, updated_at = ? WHERE id = ? AND worker = ? AND status = 'running'",
@@ -617,6 +639,14 @@ export class Store {
     return this.db.prepare(
       "SELECT * FROM tasks WHERE status IN ('pending','failed') ORDER BY priority DESC, created_at ASC LIMIT ?",
     ).all(limit) as unknown as TaskRow[];
+  }
+
+  /** 下一个「到点」任务的 run_at（只算 pending 且晚于 now）；没有则 null（消费循环到点唤醒用） */
+  nextDueAt(after = nowIso()): string | null {
+    const row = this.db.prepare(
+      "SELECT MIN(run_at) AS at FROM tasks WHERE status = 'pending' AND run_at > ?",
+    ).get(after) as { at?: string | null } | undefined;
+    return row?.at ?? null;
   }
 
   /** 该类型是否有正在跑的任务（serialTypes 用；跨进程可靠） */

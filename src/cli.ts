@@ -1,11 +1,15 @@
 import { loadConfig, typeOf, type ResolvedConfig, type TypeConfig } from "./config.ts";
 import { Logger } from "./log.ts";
-import { Store, formatTime, type TaskRow } from "./store.ts";
+import { Store, type TaskRow } from "./store.ts";
 import { renderDedupe } from "./prompt.ts";
 import { runConsume } from "./consumer.ts";
+import { runTaskOnce } from "./runner.ts";
+import { createReminder } from "./remind.ts";
+import { parseTimeText } from "./time.ts";
 import { isConsumerFresh, isPidAlive, readConsumerInfo, runDoctor, type Check } from "./doctor.ts";
-import { interruptBySavedServer, readServerInfo } from "./runtime/opencode.ts";
+import { OpenCodeRuntime, interruptBySavedServer, readServerInfo } from "./runtime/opencode.ts";
 import { spawn } from "node:child_process";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 
 type Args = { pos: string[]; opts: Map<string, string[]> };
@@ -52,19 +56,25 @@ function has(args: Args, name: string): boolean {
 }
 
 function parseRunAt(raw: string): string {
-  const rel = raw.match(/^\+(\d+)([smhd])$/);
-  if (rel) {
-    const n = Number(rel[1]);
-    const unit = rel[2] === "s" ? 1 : rel[2] === "m" ? 60 : rel[2] === "h" ? 3600 : 86400;
-    return formatTime(new Date(Date.now() + n * unit * 1000));
+  return parseTimeText(raw);
+}
+
+/** --group alert=2,program=1 → { alert: 2, program: 1 } */
+function parseGroupPools(raw: string | undefined): Record<string, number> | undefined {
+  if (!raw) return undefined;
+  const out: Record<string, number> = {};
+  for (const item of raw.split(",")) {
+    const text = item.trim();
+    if (!text) continue;
+    const eq = text.indexOf("=");
+    if (eq <= 0) throw new Error(`--group 需要 name=n 形式：${text}`);
+    const name = text.slice(0, eq).trim();
+    const n = Number(text.slice(eq + 1));
+    if (!name) throw new Error(`--group 组名不能为空：${text}`);
+    if (!Number.isFinite(n) || n < 1) throw new Error(`--group ${name} 的并发必须是 >=1 的数字`);
+    out[name] = Math.floor(n);
   }
-  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(raw)) {
-    const text = raw.replace("T", " ");
-    return text.length === 16 ? `${text}:00` : text;
-  }
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) throw new Error(`时间格式看不懂：${raw}（支持 "2026-12-01 09:00" / "+30m" / ISO）`);
-  return formatTime(d);
+  return out;
 }
 
 function parsePayload(args: Args): Record<string, unknown> {
@@ -127,7 +137,15 @@ function help(): void {
       --title "..."  --dedupe KEY  --run-at "+30m"  --priority N  --parent <id>
       --json                输出任务对象
 
-  consume                   常驻消费（--once 跑一轮；--type a,b 只消费指定类型；--concurrency N）
+  run <type>                直接执行（不走队列）：生产 + 认领 + 前台跑完，退出码反映成败
+      参数同 produce（--run-at 忽略）；日报/周报这类准点任务用它，不依赖 consumer 存活
+  run-one --task <id>       认领指定任务并执行（API / worker 用）
+
+  remind --at <时间> --text <内容>   登记一次性提醒（到点推送；迟到超过宽限不补发）
+      --at "2026-12-05 09:00" / "+2h"   --grace 120（分钟）  --title "..."  --dedupe KEY
+
+  consume                   常驻消费（--once 跑一轮；--type a,b 只消费指定类型；
+                            --group alert=2,program=1 覆盖分组额度；--concurrency N 覆盖 agent 池）
   ensure-consumer           不在跑就拉起消费者（给 cronn 每分钟守护用，幂等）
   list                      看任务（--status --type --limit --queue --json）
   show <id>                 任务详情 + 事件流 + 下游任务
@@ -151,6 +169,46 @@ function makeStore(cfg: ResolvedConfig): Store {
   return new Store(cfg.dbPath);
 }
 
+type ProduceInput = Parameters<Store["produce"]>[0];
+
+/** produce / run 共用的入参构造（dedupe 模板解析等只在这一处） */
+function buildProduceInput(cfg: ResolvedConfig, typeName: string, raw: Args): ProduceInput {
+  const type = typeOf(cfg, typeName);
+  const payload = parsePayload(raw);
+  const tpl = opt(raw, "dedupe") ?? type.dedupe;
+  const dedupeKey = tpl ? renderDedupe(tpl, payload) : "";
+  const runAtRaw = opt(raw, "run-at");
+  return {
+    type: typeName,
+    payload,
+    title: opt(raw, "title") ?? "",
+    dedupeKey,
+    dedupeScope: type.dedupeScope,
+    runAt: runAtRaw ? parseRunAt(runAtRaw) : undefined,
+    priority: Number(opt(raw, "priority") ?? 0) || 0,
+    parentId: opt(raw, "parent") ?? "",
+    maxAttempts: type.maxAttempts,
+  };
+}
+
+/** 一次性执行用的 runtime：用完只 detach，不关闭共享 serve */
+function makeOneShotRuntime(cfg: ResolvedConfig, log: Logger): {
+  get: () => Promise<OpenCodeRuntime>;
+  detach: () => void;
+} {
+  let rt: OpenCodeRuntime | null = null;
+  return {
+    get: async () => {
+      if (!rt) rt = new OpenCodeRuntime(cfg, log);
+      await rt.ensure();
+      return rt;
+    },
+    detach: () => {
+      if (rt !== null && rt.owned) rt.detach();
+    },
+  };
+}
+
 async function main(): Promise<number> {
   const raw = parse(process.argv.slice(2));
   const cmd = raw.pos[0];
@@ -168,37 +226,23 @@ async function main(): Promise<number> {
     return 2;
   }
 
-  const needsConsole = cmd === "consume";
+  const needsConsole = cmd === "consume" || cmd === "run" || cmd === "run-one";
   const log = new Logger(cfg.logDir, { quiet: !needsConsole, keepDays: cfg.log.keepDays });
 
   switch (cmd) {
     case "produce": {
       const typeName = raw.pos[1];
       if (!typeName) { console.error("用法：pipeagent produce <type> [--payload k=v]"); return 2; }
-      let type: TypeConfig;
+      let input: ProduceInput;
       try {
-        type = typeOf(cfg, typeName);
+        input = buildProduceInput(cfg, typeName, raw);
       } catch (e) {
         console.error(e instanceof Error ? e.message : String(e));
         return 2;
       }
-      const payload = parsePayload(raw);
-      const tpl = opt(raw, "dedupe") ?? type.dedupe;
-      const dedupeKey = tpl ? renderDedupe(tpl, payload) : "";
-      const runAtRaw = opt(raw, "run-at");
       const store = makeStore(cfg);
       try {
-        const r = store.produce({
-          type: typeName,
-          payload,
-          title: opt(raw, "title") ?? "",
-          dedupeKey,
-          dedupeScope: type.dedupeScope,
-          runAt: runAtRaw ? parseRunAt(runAtRaw) : undefined,
-          priority: Number(opt(raw, "priority") ?? 0) || 0,
-          parentId: opt(raw, "parent") ?? "",
-          maxAttempts: type.maxAttempts,
-        });
+        const r = store.produce(input);
         if (has(raw, "json")) {
           console.log(JSON.stringify({ ...r.task, deduped: r.deduped }, null, 2));
         } else {
@@ -213,12 +257,131 @@ async function main(): Promise<number> {
     case "consume": {
       const typesRaw = opt(raw, "type");
       const concurrencyRaw = opt(raw, "concurrency");
+      let pools: Record<string, number> | undefined;
+      try {
+        pools = parseGroupPools(opt(raw, "group"));
+      } catch (e) {
+        console.error(e instanceof Error ? e.message : String(e));
+        return 2;
+      }
       return await runConsume({
         configPath: cfg.configPath,
         once: has(raw, "once"),
         types: typesRaw ? typesRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
         concurrency: concurrencyRaw ? Number(concurrencyRaw) : undefined,
+        pools,
       }, log);
+    }
+
+    case "run": {
+      const typeName = raw.pos[1];
+      if (!typeName) { console.error("用法：pipeagent run <type> [--payload k=v]"); return 2; }
+      let type: TypeConfig;
+      let input: ProduceInput;
+      try {
+        type = typeOf(cfg, typeName);
+        input = buildProduceInput(cfg, typeName, raw);
+      } catch (e) {
+        console.error(e instanceof Error ? e.message : String(e));
+        return 2;
+      }
+      input.runAt = undefined; // 直跑：立刻执行，忽略未来的 run_at
+
+      const store = makeStore(cfg);
+      const runtime = makeOneShotRuntime(cfg, log);
+      try {
+        const r = store.produce(input);
+        if (r.deduped) {
+          if (r.task.status === "running") {
+            console.log(`${r.task.id} 正在执行（幂等命中），不重复跑`);
+            return 0;
+          }
+          if (r.task.status !== "pending" && r.task.status !== "failed") {
+            console.log(`${r.task.id}（已存在，幂等命中，状态 ${r.task.status}）`);
+            return 0;
+          }
+          console.log(`${r.task.id}（幂等命中，继续执行）`);
+        } else {
+          console.log(`已生产 ${r.task.id}`);
+        }
+
+        const worker = `${os.hostname()}#${process.pid}#run`;
+        const task = store.claimById(r.task.id, {
+          worker,
+          leaseSec: type.timeoutSeconds + cfg.engine.leaseMarginSeconds,
+        });
+        if (!task) {
+          console.log(`${r.task.id} 已被其它 worker 认领，跳过`);
+          return 0;
+        }
+        const outcome = await runTaskOnce({ cfg, store, log, runtime: runtime.get }, task);
+        const after = store.get(task.id);
+        if (after?.result) console.log(after.result);
+        if (after?.error) console.error(after.error);
+        console.log(`${task.id} → ${outcome}`);
+        return outcome === "done" ? 0 : 1;
+      } finally {
+        runtime.detach();
+        store.close();
+      }
+    }
+
+    case "run-one": {
+      const id = opt(raw, "task") ?? raw.pos[1];
+      if (!id) { console.error("用法：pipeagent run-one --task <id>"); return 2; }
+      const store = makeStore(cfg);
+      const runtime = makeOneShotRuntime(cfg, log);
+      try {
+        const row = store.get(id);
+        if (!row) { console.error(`任务不存在：${id}`); return 1; }
+        if (row.status === "running") { console.log(`${id} 正在执行，跳过`); return 0; }
+        if (row.status !== "pending" && row.status !== "failed") {
+          console.log(`${id} 状态 ${row.status}，跳过`);
+          return 0;
+        }
+        const type = typeOf(cfg, row.type);
+        const worker = `${os.hostname()}#${process.pid}#one`;
+        const task = store.claimById(id, {
+          worker,
+          leaseSec: type.timeoutSeconds + cfg.engine.leaseMarginSeconds,
+        });
+        if (!task) { console.log(`${id} 认领失败（已被其它 worker 拿走）`); return 0; }
+        const outcome = await runTaskOnce({ cfg, store, log, runtime: runtime.get }, task);
+        console.log(`${id} → ${outcome}`);
+        return outcome === "done" ? 0 : 1;
+      } finally {
+        runtime.detach();
+        store.close();
+      }
+    }
+
+    case "remind": {
+      const at = opt(raw, "at");
+      const text = opt(raw, "text");
+      if (!at || !text) {
+        console.error('用法：pipeagent remind --at "2026-12-05 09:00" --text "出去玩" [--grace 120]');
+        return 2;
+      }
+      const graceRaw = opt(raw, "grace");
+      const store = makeStore(cfg);
+      try {
+        const r = createReminder(cfg, store, {
+          at,
+          text,
+          graceMinutes: graceRaw ? Number(graceRaw) : undefined,
+          title: opt(raw, "title"),
+          dedupe: opt(raw, "dedupe"),
+        });
+        console.log(r.deduped
+          ? `${r.task.id}（已存在，幂等命中）`
+          : `${r.task.id} 将在 ${r.task.run_at} 提醒`);
+        return 0;
+      } catch (e) {
+        console.error(e instanceof Error ? e.message : String(e));
+        return 2;
+      } finally {
+        store.close();
+      }
     }
 
     case "ensure-consumer": {

@@ -18,6 +18,13 @@ engine:
   eventKeepDays: 30
   serialTypes: [commit]          # 同类型同时只跑一条（提交必须串行）
 
+  # 分组池：任务按 types.<t>.group（缺省取 executor）分额度，组之间互不饿死。
+  # 不写时：agent = concurrency，program = 1。新增渠道（预警/日志/慢SQL）在这里加一组即可。
+  pools:
+    agent: 4
+    program: 1
+  # maxTotalConcurrency: 6       # 所有池合计上限，0/不写 = 不限；渠道多了建议设上
+
 # 数据源：一个 source 一条查询；某条失败不影响其它
 sources:
   - id: mine
@@ -96,6 +103,16 @@ types:
     artifacts:
       require: ["reports/{{slot}}-{{date}}.md"]
 
+  # 临时提醒：`pipeagent remind --at "2026-12-05 09:00" --text "出去玩"`
+  # 到点推送；迟到超过宽限（默认 120 分钟）静默跳过，不补发
+  remind:
+    executor: program
+    entry: ./jobs/remind.mjs
+    timeoutSeconds: 60
+    maxAttempts: 2
+    dedupe: "remind:{at}:{text}"
+    dedupeScope: ever
+
   # 镜像同步：给 gread 提供较新的只读代码
   mirror-sync:
     executor: program
@@ -131,6 +148,7 @@ notify:
     failedFirst: { enabled: true,  types: [analyze] }
     failedFinal: { enabled: true,  types: ["*"] }
     report:      { enabled: true,  types: [report] }
+    remind:      { enabled: true,  types: [remind] }
   channels: [wecom]
   wecom:
     keyFile: "%LOCALAPPDATA%/tapd-bug-bot/notify.json"

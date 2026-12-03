@@ -23,7 +23,8 @@ jobs:
   # 其它任务按需添加（不加就不会跑）：
   # - name: "pipeagent 日报"
   #   spec: "30 9 * * *"
-  #   command: 'cd "D:/bugBot/pipeagent" && pipeagent produce report --payload slot=yesterday'
+  #   command: 'cd "D:/bugBot/pipeagent" && pipeagent run report --payload slot=yesterday'
+  #   # run = 前台直跑：准点、不依赖 consumer 存活，退出码反映成败（可配 repeater 重试）
   #
   # - name: "pipeagent 通知分发"
   #   spec: "*/5 * * * *"

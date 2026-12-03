@@ -1,23 +1,22 @@
 import os from "node:os";
 import fs from "node:fs";
-import { loadConfig, type ResolvedConfig } from "./config.ts";
+import { loadConfig, resolvePools, typesOfGroup, type ResolvedConfig } from "./config.ts";
 import { Logger } from "./log.ts";
 import { Store, nowIso, type TaskRow } from "./store.ts";
-import { resolveFx } from "./fx.ts";
-import type { ExecContext, ExecMetrics, ExecOutcome } from "./exec.ts";
-import { renderDedupe, safeJson } from "./prompt.ts";
 import { OpenCodeRuntime } from "./runtime/opencode.ts";
-import { runProgram } from "./executors/program.ts";
-import { runAgent } from "./executors/agent.ts";
+import { runTaskOnce } from "./runner.ts";
 import { consumerInfoPath } from "./doctor.ts";
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export type ConsumeOptions = {
   configPath: string;
   once?: boolean;
   types?: string[];
+  /** 覆盖 agent 池并发（兼容旧 --concurrency） */
   concurrency?: number;
+  /** 覆盖任意组并发，如 { alert: 2 }（--group alert=2） */
+  pools?: Record<string, number>;
+  /** 优雅停止：不再认领新任务，等在跑的结束（测试 / 父进程控制用） */
+  signal?: AbortSignal;
 };
 
 function maxTimeoutSeconds(cfg: ResolvedConfig): number {
@@ -28,15 +27,21 @@ function maxTimeoutSeconds(cfg: ResolvedConfig): number {
   return max;
 }
 
-function leaseFor(cfg: ResolvedConfig, task: TaskRow): number {
-  const t = cfg.types[task.type];
-  const timeout = t?.timeoutSeconds ?? 900;
-  return timeout + cfg.engine.leaseMarginSeconds;
+/** "YYYY-MM-DD HH:mm:ss"（本机时区）→ 距现在多少毫秒；空 / 非法返回 null */
+function msUntil(at: string | null): number | null {
+  if (!at) return null;
+  const t = new Date(at.replace(" ", "T")).getTime();
+  return Number.isNaN(t) ? null : t - Date.now();
 }
 
 /**
  * 消费者：认领 → 执行 → 落结果。
  * 同一台机器可以起多个，靠数据库原子认领互斥。
+ *
+ * 调度模型（方案 1）：
+ *   - 分组池：按 types.<t>.group（缺省 executor）分额度，组之间不互相饿死；
+ *   - 三源唤醒：任务完成 / 下一个 run_at 到点 / 兜底轮询，任一发生就重新认领；
+ *   - 每个被认领的任务自己一个 async 协程，互不等待（实现见 runner.runTaskOnce）。
  */
 export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<number> {
   let cfg = loadConfig(opts.configPath);
@@ -49,148 +54,68 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
     return runtime;
   };
 
-  const active = new Map<string, Promise<void>>();
+  /** taskId → 所属组 + 协程；active.size 即全局在跑数 */
+  const active = new Map<string, { group: string; promise: Promise<void> }>();
+  const poolActive = new Map<string, number>();
+  const activeIn = (group: string): number => poolActive.get(group) ?? 0;
+  const totalActive = (): number => active.size;
+
   let stopping = false;
   let slot = 0;
   let lastPrune = 0;
+
+  // ---- 三源唤醒 ----------------------------------------------------------
+  let wake: (() => void) | null = null;
+  let wakePending = false;
+
+  const signalWake = (): void => {
+    const w = wake;
+    if (!w) { wakePending = true; return; }
+    wake = null;
+    w();
+  };
+
+  /** 睡 ms，或被 signalWake 提前叫醒（定时器必须保持 ref：否则无任务时进程会直接退出） */
+  const sleepOrWake = (ms: number): Promise<void> => new Promise((resolve) => {
+    const timer = setTimeout(() => { wake = null; resolve(); }, ms);
+    wake = () => { clearTimeout(timer); resolve(); };
+  });
 
   const onSignal = (): void => {
     if (stopping) return;
     stopping = true;
     log.warn("收到停止信号：不再认领新任务，等在跑的任务结束（再按一次强制退出）");
+    signalWake();
     process.once("SIGINT", () => process.exit(130));
   };
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
+  const onAbort = (): void => onSignal();
+  if (opts.signal) {
+    if (opts.signal.aborted) onSignal();
+    else opts.signal.addEventListener("abort", onAbort, { once: true });
+  }
 
-  const execute = async (task: TaskRow): Promise<void> => {
-    const type = cfg.types[task.type];
-    const timeout = type?.timeoutSeconds ?? 900;
-    const leaseSec = leaseFor(cfg, task);
-    let lost = false;
-
-    // claim 时用「最长的租约」保证不误判过期，认领后立刻按本任务时长收窄
-    if (!store.heartbeat(task.id, task.worker, leaseSec)) {
-      log.warn(`${task.id} 认领后租约已失效，跳过`);
-      return;
-    }
-
-    const hb = setInterval(() => {
-      if (!store.heartbeat(task.id, task.worker, leaseSec)) {
-        lost = true;
-        log.warn(`${task.id} 租约丢失：放弃本轮结果`);
-      }
-    }, Math.max(10, cfg.engine.heartbeatSeconds) * 1000);
-    hb.unref?.();
-
-    const runId = store.startRun(task, task.worker);
-    let metrics: ExecMetrics | null = null;
-
-    const rootCauseOf = (text: string): string => {
-      const m = /^根因[:：]\s*(.+)$/m.exec(text ?? "");
-      return m ? (m[1] ?? "").trim().slice(0, 500) : "";
-    };
-
-    /** 收尾这次执行：有花费才取汇率，取不到不影响主流程 */
-    const recordRun = async (
-      status: "done" | "failed" | "rate_limited",
-      input: { error?: string; rootCause?: string; m?: ExecMetrics | null },
-    ): Promise<void> => {
-      const m = input.m ?? metrics;
-      let fxRate = 0;
-      let costCny = 0;
-      if (m && m.cost > 0) {
-        try {
-          const fx = await resolveFx(store);
-          fxRate = fx.rate;
-          costCny = m.cost * fx.rate;
-        } catch { /* 汇率失败不影响任务 */ }
-      }
-      store.finishRun(runId, {
-        status,
-        costUsd: m?.cost ?? 0,
-        fxRate,
-        costCny,
-        tokens: m?.tokens,
-        model: m?.model,
-        error: input.error,
-        rootCause: input.rootCause,
+  /** 挂一个任务协程：异常只记日志，绝不逃逸成未处理的 rejection */
+  const startTask = (task: TaskRow, group: string): void => {
+    poolActive.set(group, activeIn(group) + 1);
+    const promise = runTaskOnce({
+      cfg,
+      store,
+      log,
+      runtime: runtimeFor,
+      onFollowUp: signalWake,
+    }, task)
+      .then(() => undefined)
+      .catch((e) => {
+        log.error(`${task.id} 执行协程异常：${e instanceof Error ? e.message : String(e)}`);
+      })
+      .finally(() => {
+        poolActive.set(group, Math.max(0, activeIn(group) - 1));
+        active.delete(task.id);
+        signalWake();
       });
-    };
-
-    const ctx: ExecContext = { task, cfg, log, store, runtime: runtimeFor };
-
-    /** 成功后按类型配置产下游（N10：analyze → commit）；失败只记日志，不影响主任务 */
-    const produceFollowUps = (outcome: ExecOutcome): void => {
-      const childTypes = cfg.types[task.type]?.followUps ?? [];
-      if (childTypes.length === 0) return;
-      const payload = safeJson(task.payload);
-      const base = {
-        parent_task_id: task.id,
-        analyze_task_id: task.id,
-        task_id: task.id,
-        bug_id: String(payload.id ?? ""),
-        title: task.title,
-        artifacts: outcome.artifacts,
-      };
-      for (const childName of childTypes) {
-        const child = cfg.types[childName];
-        if (!child) continue;
-        try {
-          const key = child.dedupe ? renderDedupe(child.dedupe, base) : "";
-          const r = store.produce({
-            type: childName,
-            payload: base,
-            title: `${childName} ${task.id}`.slice(0, 80),
-            dedupeKey: key,
-            dedupeScope: child.dedupeScope,
-            parentId: task.id,
-            maxAttempts: child.maxAttempts,
-          });
-          log.info(`  ${task.id} → 下游 ${r.task.id}（${childName}${r.deduped ? "，重复已挡" : ""}）`);
-        } catch (e) {
-          log.error(`${task.id} 产下游 ${childName} 失败：${e instanceof Error ? e.message : String(e)}`);
-        }
-      }
-    };
-
-    try {
-      const outcome = type?.executor === "agent" ? await runAgent(ctx) : await runProgram(ctx);
-      metrics = { cost: outcome.cost, tokens: outcome.tokens, model: outcome.model };
-
-      if (lost) return;
-      if (outcome.rateLimited) {
-        await recordRun("rate_limited", { error: outcome.result || "provider 限流（429）" });
-        store.rateLimited(task.id, task.worker, outcome.result || "provider 限流（429）");
-        log.warn(`${task.id} 限流，退回队列（不计 attempts）`);
-        return;
-      }
-      if (type?.requireArtifacts && outcome.artifacts.length === 0) {
-        throw new Error(`没有产生任何产物（types.${task.type}.requireArtifacts=true）`);
-      }
-      const ok = store.complete(task.id, task.worker, {
-        result: outcome.result,
-        artifacts: outcome.artifacts,
-        sessionId: outcome.sessionId,
-      });
-      if (!ok) {
-        store.closeRunningRuns(task.id, "crashed", "完成时已不持有租约");
-        log.warn(`${task.id} 完成时已不持有租约，结果作废`);
-        return;
-      }
-      produceFollowUps(outcome);
-      await recordRun("done", { rootCause: rootCauseOf(outcome.result) });
-      log.info(`完成 ${task.id}（${task.type}，${outcome.artifacts.length} 个产物，$${outcome.cost.toFixed(6)}）`);
-    } catch (e) {
-      if (lost) return;
-      const msg = e instanceof Error ? e.message : String(e);
-      const m = (e as { metrics?: ExecMetrics }).metrics ?? metrics;
-      await recordRun("failed", { error: msg, m });
-      store.fail(task.id, task.worker, msg);
-      log.error(`失败 ${task.id}（${task.type}）：${msg}`);
-    } finally {
-      clearInterval(hb);
-    }
+    active.set(task.id, { group, promise });
   };
 
   const reap = (): void => {
@@ -201,14 +126,16 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
   };
 
   /** 心跳文件：doctor 用它判断消费者是否活着（不写库，避免和任务状态混在一起） */
-  const writePresence = (concurrency: number): void => {
+  const writePresence = (pools: Record<string, number>, maxTotal: number): void => {
     try {
       fs.mkdirSync(cfg.data, { recursive: true });
       fs.writeFileSync(consumerInfoPath(cfg), JSON.stringify({
         pid: process.pid,
         at: nowIso(),
         pollSeconds: cfg.engine.pollSeconds,
-        concurrency,
+        concurrency: pools.agent ?? 0,
+        pools,
+        maxTotalConcurrency: maxTotal,
         types: opts.types ?? [],
         host: os.hostname(),
       }), "utf8");
@@ -217,9 +144,19 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
 
   try {
     while (!stopping) {
-      cfg = loadConfig(opts.configPath);
-      const concurrency = Math.max(1, opts.concurrency ?? cfg.engine.concurrency);
-      writePresence(concurrency);
+      try {
+        cfg = loadConfig(opts.configPath);
+      } catch (e) {
+        // 配置被改坏（如新组没配池）不应让常驻进程崩溃重启；沿用上一轮配置继续跑
+        log.error(`配置加载失败，沿用上一轮：${e instanceof Error ? e.message : String(e)}`);
+        await sleepOrWake(Math.max(1, cfg.engine.pollSeconds) * 1000);
+        continue;
+      }
+      const limits: Record<string, number> = { ...resolvePools(cfg), ...(opts.pools ?? {}) };
+      if (opts.concurrency !== undefined) limits.agent = Math.max(1, opts.concurrency);
+      const maxTotal = cfg.engine.maxTotalConcurrency > 0 ? cfg.engine.maxTotalConcurrency : Infinity;
+
+      writePresence(limits, Number.isFinite(maxTotal) ? maxTotal : 0);
       reap();
 
       if (Date.now() - lastPrune > 3600_000) {
@@ -227,31 +164,48 @@ export async function runConsume(opts: ConsumeOptions, log: Logger): Promise<num
         lastPrune = Date.now();
       }
 
-      while (!stopping && active.size < concurrency) {
-        // 串行类型：库里已有 running 的就不认领（跨进程可靠，不只看本进程 active）
-        const excludeTypes = cfg.engine.serialTypes.filter((t) => store.hasRunningType(t));
-        const task = store.claim({
-          worker: `${os.hostname()}#${process.pid}#${slot++}`,
-          leaseSec: maxTimeoutSeconds(cfg) + cfg.engine.leaseMarginSeconds,
-          retryGapMinutes: cfg.engine.retryGapMinutes,
-          types: opts.types,
-          excludeTypes,
-        });
-        if (!task) break;
-        log.info(`认领 ${task.id}（${task.type}${task.title ? `，${task.title}` : ""}，第 ${task.attempts} 次）`);
-        const p = execute(task).finally(() => { active.delete(task.id); });
-        active.set(task.id, p);
+      for (const group of Object.keys(limits)) {
+        const limit = Math.max(0, Math.floor(limits[group] ?? 0));
+        if (limit <= 0) continue;
+        // 空数组在 claim 里等于「不过滤」，必须跳过，否则会抢到别的组的任务
+        const claimTypes = typesOfGroup(cfg, group, opts.types);
+        if (claimTypes.length === 0) continue;
+
+        while (!stopping && activeIn(group) < limit && totalActive() < maxTotal) {
+          // 串行类型：库里已有 running 的就不认领（跨进程可靠，不只看本进程 active）
+          const excludeTypes = cfg.engine.serialTypes.filter((t) => store.hasRunningType(t));
+          const task = store.claim({
+            worker: `${os.hostname()}#${process.pid}#${group}#${slot++}`,
+            leaseSec: maxTimeoutSeconds(cfg) + cfg.engine.leaseMarginSeconds,
+            retryGapMinutes: cfg.engine.retryGapMinutes,
+            types: claimTypes,
+            excludeTypes,
+          });
+          if (!task) break;
+          log.info(`认领 ${task.id}（${group}:${task.type}${task.title ? `，${task.title}` : ""}，第 ${task.attempts} 次）`);
+          startTask(task, group);
+        }
       }
 
       if (opts.once) break;
-      await sleep(Math.max(1, cfg.engine.pollSeconds) * 1000);
+      if (stopping) break;
+      // 睡眠期间发生过完成事件：立刻回上面再认领一轮
+      if (wakePending) { wakePending = false; continue; }
+
+      const pollMs = Math.max(1, cfg.engine.pollSeconds) * 1000;
+      const hasRoom = Object.entries(limits).some(([g, n]) =>
+        activeIn(g) < Math.max(0, Math.floor(n ?? 0)) && totalActive() < maxTotal);
+      const due = hasRoom ? msUntil(store.nextDueAt()) : null;
+      const wait = due === null ? pollMs : Math.min(pollMs, Math.max(20, due));
+      await sleepOrWake(wait);
     }
 
     if (active.size > 0) log.info(`等待 ${active.size} 条任务结束…`);
-    await Promise.allSettled([...active.values()]);
+    await Promise.allSettled([...active.values()].map((v) => v.promise));
     return 0;
   } finally {
     for (const t of ["SIGINT", "SIGTERM"] as const) process.removeListener(t, onSignal);
+    opts.signal?.removeEventListener("abort", onAbort);
     const rt = runtime as OpenCodeRuntime | null;
     if (rt !== null && rt.owned) rt.detach();
     try {

@@ -52,12 +52,15 @@ pipeagent show <任务 id>
 
 ---
 
-## 命令（11 条）
+## 命令（14 条）
 
 | 命令 | 作用 |
 |---|---|
 | `produce <type>` | 生产任务；`--payload k=v`、`--dedupe`、`--run-at "+30m"`、`--priority`、`--json` |
-| `consume` | 常驻消费；`--once` 跑一轮、`--type a,b`、`--concurrency N` |
+| `run <type>` | 前台直跑（生产 + 认领 + 执行）：参数同 produce，`--run-at` 忽略；退出码反映成败，给「准点必须跑」的定时任务用 |
+| `run-one --task <id>` | 认领指定任务并执行（API / worker 用） |
+| `remind --at <时间> --text <内容>` | 登记一次性提醒；`--grace 120`（分钟）、`--title`、`--dedupe` |
+| `consume` | 常驻消费；`--once` 跑一轮、`--type a,b`、`--group alert=2,program=1`（覆盖分组额度）、`--concurrency N`（覆盖 agent 池） |
 | `ensure-consumer` | 消费者不在跑就拉起（幂等；给 cronn 每分钟守护用） |
 | `list` | 看任务；`--status`、`--type`、`--queue`、`--json` |
 | `show <id>` | 详情 + 事件流 + 下游任务 |
@@ -141,7 +144,10 @@ code:
 ```yaml
 # 只写和公共配置不同的字段
 engine:
-  concurrency: 8
+  concurrency: 8                 # = pools.agent（agent 池额度）
+  pools:
+    program: 2                   # 本机把 program 池从缺省 1 调到 2
+  maxTotalConcurrency: 6         # 所有池合计上限
 types:
   analyze:
     model: deepseek/deepseek-chat
