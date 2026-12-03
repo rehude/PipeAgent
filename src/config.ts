@@ -83,6 +83,16 @@ export type RuntimeConfig = {
   permissions: string;
 };
 
+export type ApiConfig = {
+  /** 是否启动 HTTP 服务（默认关；开了才有端口监听） */
+  enabled: boolean;
+  /** 绑定地址：默认只回环；改 0.0.0.0 需自行加防火墙 */
+  host: string;
+  port: number;
+  /** token 文件；空 = <data>/api-token（首次启动自动生成） */
+  tokenFile: string;
+};
+
 export type CronnConfig = {
   /** 本机 cronn 的任务定义（yml），用于 doctor 校验；空 = 不校验 */
   config: string;
@@ -130,6 +140,7 @@ export type ResolvedConfig = {
   firstRun: { mode: "since" | "all" | "none"; sinceDays: number };
   runtime: RuntimeConfig;
   cronn: CronnConfig;
+  api: ApiConfig;
   notify: NotifyConfig;
   code: CodeConfig;
   /** 必须存在的项：`consume` 或 `produce <type>` */
@@ -494,6 +505,14 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
   const notify = parseNotify(raw.notify);
   notify.wecom.keyFile = expandPath(notify.wecom.keyFile);
 
+  const apiRaw = (raw.api ?? {}) as Record<string, unknown>;
+  const api: ApiConfig = {
+    enabled: apiRaw.enabled === true,
+    host: str(apiRaw.host, "127.0.0.1"),
+    port: Math.max(1, Math.floor(num(apiRaw.port, 8787))),
+    tokenFile: str(apiRaw.tokenFile) ? expandPath(str(apiRaw.tokenFile)) : "",
+  };
+
   const codeRaw = (raw.code ?? {}) as Record<string, unknown>;
   const code: CodeConfig = {
     mirrors: str(codeRaw.mirrors) ? resolveFrom(rootDir, str(codeRaw.mirrors)) : path.join(data, "mirrors"),
@@ -521,6 +540,7 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     firstRun,
     runtime,
     cronn,
+    api,
     notify,
     code,
     required,

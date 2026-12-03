@@ -13,6 +13,8 @@ export type Check = {
 
 export type ConsumerInfo = { pid: number; at: string; pollSeconds: number };
 
+export type ServeInfo = { pid: number; at: string; host: string; port: number };
+
 export type DoctorInput = {
   cfg: ResolvedConfig;
   consumer: ConsumerInfo | null;
@@ -20,6 +22,9 @@ export type DoctorInput = {
   cronnText: string | null;
   cronnJobs: Array<{ command: string; enabled?: boolean }> | null;
   fileExists: (abs: string) => boolean;
+  /** API 服务心跳（api.enabled=false 时不要求） */
+  serve?: ServeInfo | null;
+  serveAlive?: boolean;
   now?: Date;
 };
 
@@ -42,6 +47,30 @@ export function isConsumerFresh(info: ConsumerInfo, now = new Date()): boolean {
   const ageMs = now.getTime() - parseTime(info.at);
   const maxAgeMs = Math.max(info.pollSeconds * 3, 60) * 1000;
   return ageMs <= maxAgeMs;
+}
+
+export function serveInfoPath(cfg: ResolvedConfig): string {
+  return path.join(cfg.data, "serve.json");
+}
+
+export function readServeInfo(cfg: ResolvedConfig): ServeInfo | null {
+  try {
+    const j = JSON.parse(fs.readFileSync(serveInfoPath(cfg), "utf8")) as Partial<ServeInfo>;
+    if (j.pid && j.at && j.port) {
+      return {
+        pid: Number(j.pid),
+        at: String(j.at),
+        host: String(j.host ?? "127.0.0.1"),
+        port: Number(j.port),
+      };
+    }
+  } catch { /* 没在跑 */ }
+  return null;
+}
+
+/** serve 每 15 秒写一次心跳，超过 60 秒算不新鲜 */
+export function isServeFresh(info: ServeInfo, now = new Date()): boolean {
+  return now.getTime() - parseTime(info.at) <= 60_000;
 }
 
 export function isPidAlive(pid: number): boolean {
@@ -267,6 +296,42 @@ export function doctorChecks(input: DoctorInput): Check[] {
         });
   }
 
+  // ---- API 服务（启用了才检查）----
+  if (cfg.api.enabled) {
+    const serve = input.serve ?? null;
+    const alive = input.serveAlive ?? false;
+    if (!serve) {
+      checks.push({
+        level: "fail",
+        title: "API 服务",
+        detail: "api.enabled=true，但没有找到 serve.json 心跳",
+        hint: "启动：pipeagent serve（或让 cronn 的 ensure-serve 拉起）",
+      });
+    } else if (!alive) {
+      checks.push({
+        level: "fail",
+        title: "API 服务",
+        detail: `心跳文件里的进程 ${serve.pid} 已不存在（最后心跳 ${serve.at}）`,
+        hint: "serve 挂了：pipeagent ensure-serve",
+      });
+    } else if (!isServeFresh(serve, new Date(now))) {
+      checks.push({
+        level: "fail",
+        title: "API 服务",
+        detail: `进程 ${serve.pid} 在，但心跳已 ${Math.round((now - parseTime(serve.at)) / 1000)}s 没更新`,
+        hint: "serve 可能卡住：重启该进程",
+      });
+    } else {
+      checks.push({
+        level: "ok",
+        title: "API 服务",
+        detail: `运行中 http://${serve.host}:${serve.port}（pid=${serve.pid}）`,
+      });
+    }
+  } else {
+    checks.push({ level: "ok", title: "API 服务", detail: "未启用（api.enabled=false）" });
+  }
+
   return checks;
 }
 
@@ -275,6 +340,7 @@ export type DoctorOptions = { cronnApiTimeoutMs?: number };
 /** 采集事实 + 断言；不启动/不修改任何东西 */
 export async function runDoctor(cfg: ResolvedConfig, opts: DoctorOptions = {}): Promise<Check[]> {
   const consumer = readConsumerInfo(cfg);
+  const serve = readServeInfo(cfg);
 
   let cronnText: string | null = null;
   if (cfg.cronn.config) {
@@ -300,6 +366,8 @@ export async function runDoctor(cfg: ResolvedConfig, opts: DoctorOptions = {}): 
     cfg,
     consumer,
     consumerAlive: consumer ? isPidAlive(consumer.pid) : false,
+    serve,
+    serveAlive: serve ? isPidAlive(serve.pid) : false,
     cronnText,
     cronnJobs,
     fileExists: (abs) => { try { return fs.existsSync(abs); } catch { return false; } },

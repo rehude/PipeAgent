@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Store } from "../src/store.ts";
+import { collectStats } from "../src/stats.ts";
 import { resolveFx } from "../src/fx.ts";
 import { collectUsage, usageSection } from "./lib/usage.mjs";
 import { sendEvent } from "./lib/notify/index.mjs";
@@ -46,50 +47,23 @@ export default async function dailyReport({ task, payload, workspace, data, noti
   const db = new DatabaseSync(path.join(data, "pipeagent.db"));
   const store = new Store(path.join(data, "pipeagent.db"));
 
-  const taskCounts = db.prepare(`
-    SELECT COUNT(*) n,
-           SUM(status='done') done,
-           SUM(status='failed' AND attempts < max_attempts) retrying,
-           SUM(status='failed' AND attempts >= max_attempts) failed_final,
-           SUM(status='cancelled') cancelled
-      FROM tasks
-     WHERE COALESCE(NULLIF(finished_at,''), updated_at) >= ?
-       AND COALESCE(NULLIF(finished_at,''), updated_at) < ?
-  `).get(from, to);
-
-  const runs = db.prepare(`
-    SELECT COUNT(*) runs,
-           SUM(status='done') runs_done,
-           SUM(status='failed') runs_failed,
-           SUM(status='rate_limited') runs_rate_limited,
-           SUM(status='crashed') runs_crashed,
-           COALESCE(SUM(cost_usd),0) usd,
-           COALESCE(SUM(cost_cny),0) cny,
-           COALESCE(SUM(json_extract(tokens_json,'$.input')),0) tin,
-           COALESCE(SUM(json_extract(tokens_json,'$.output')),0) tout,
-           COALESCE(SUM(json_extract(tokens_json,'$.reasoning')),0) treason
-      FROM task_runs
-     WHERE finished_at >= ? AND finished_at < ?
-  `).get(from, to);
-
-  const topTypes = db.prepare(`
-    SELECT t.type, COALESCE(SUM(r.cost_usd),0) usd, COUNT(*) runs
-      FROM task_runs r JOIN tasks t ON t.id = r.task_id
-     WHERE r.finished_at >= ? AND r.finished_at < ?
-     GROUP BY t.type
-     ORDER BY usd DESC, runs DESC
-     LIMIT 3
-  `).all(from, to);
-
-  const failed = db.prepare(`
-    SELECT id, type, error, payload
-      FROM tasks
-     WHERE status='failed' AND attempts >= max_attempts
-       AND COALESCE(NULLIF(finished_at,''), updated_at) >= ?
-       AND COALESCE(NULLIF(finished_at,''), updated_at) < ?
-     ORDER BY updated_at DESC
-     LIMIT 10
-  `).all(from, to);
+  // 口径与 GET /stats 共用唯一实现（src/stats.ts）
+  const stats = collectStats(db, from, to);
+  const taskCounts = { ...stats.tasks, failed_final: stats.tasks.failedFinal };
+  const runs = {
+    runs: stats.runs.runs,
+    runs_done: stats.runs.done,
+    runs_failed: stats.runs.failed,
+    runs_rate_limited: stats.runs.rateLimited,
+    runs_crashed: stats.runs.crashed,
+    usd: stats.runs.usd,
+    cny: stats.runs.cny,
+    tin: stats.runs.tin,
+    tout: stats.runs.tout,
+    treason: stats.runs.treason,
+  };
+  const topTypes = stats.topTypes.slice(0, 3);
+  const failed = stats.failed.slice(0, 10);
 
   let fx = { rate: 7.2, source: "兜底" };
   try {

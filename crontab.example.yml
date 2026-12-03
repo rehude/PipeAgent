@@ -20,6 +20,11 @@ jobs:
     spec: "@every 1m"
     command: 'cd "D:/bugBot/pipeagent" && pipeagent ensure-consumer'
 
+  # 必须③：API 服务守护（api.enabled=true 时才有意义；幂等）
+  - name: "pipeagent API 守护"
+    spec: "@every 1m"
+    command: 'cd "D:/bugBot/pipeagent" && pipeagent ensure-serve'
+
   # 其它任务按需添加（不加就不会跑）：
   # - name: "pipeagent 日报"
   #   spec: "30 9 * * *"

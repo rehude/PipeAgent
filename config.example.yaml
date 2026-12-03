@@ -135,6 +135,13 @@ runtime:
   model: deepseek/deepseek-flash
   permissions: ./opencode.json   # 支持 ${workspace} 占位符，启动时替换
 
+# HTTP API：产任务 / 查询 / 直跑 / 提醒 / 统计（默认关闭；开了才有端口监听）
+# token 首次启动自动生成到 <data>/api-token，客户端用 Authorization: Bearer <token>
+api:
+  enabled: false
+  host: 127.0.0.1      # 只回环；要局域网访问改 0.0.0.0 并自行加防火墙
+  port: 8787
+
 # 代码读取：gread（tools/）与 mirror-sync 共用
 code:
   mirrors: "%LOCALAPPDATA%/tapd-bug-bot/mirrors"   # 只读 bare mirror 目录

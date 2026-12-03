@@ -6,8 +6,9 @@ import { runConsume } from "./consumer.ts";
 import { runTaskOnce } from "./runner.ts";
 import { createReminder } from "./remind.ts";
 import { parseTimeText } from "./time.ts";
-import { isConsumerFresh, isPidAlive, readConsumerInfo, runDoctor, type Check } from "./doctor.ts";
+import { isConsumerFresh, isPidAlive, isServeFresh, readConsumerInfo, readServeInfo, runDoctor, type Check } from "./doctor.ts";
 import { OpenCodeRuntime, interruptBySavedServer, readServerInfo } from "./runtime/opencode.ts";
+import { apiTokenPath, startApi } from "./api/server.ts";
 import { spawn } from "node:child_process";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -147,6 +148,8 @@ function help(): void {
   consume                   常驻消费（--once 跑一轮；--type a,b 只消费指定类型；
                             --group alert=2,program=1 覆盖分组额度；--concurrency N 覆盖 agent 池）
   ensure-consumer           不在跑就拉起消费者（给 cronn 每分钟守护用，幂等）
+  serve                     HTTP API 服务（api.enabled=true 才启动；127.0.0.1:8787）
+  ensure-serve              API 服务不在跑就拉起（给 cronn 每分钟守护用，幂等）
   list                      看任务（--status --type --limit --queue --json）
   show <id>                 任务详情 + 事件流 + 下游任务
   retry <id>                手动重跑
@@ -396,6 +399,45 @@ async function main(): Promise<number> {
       const child = spawn(process.execPath, args, { detached: true, stdio: "ignore", windowsHide: true });
       child.unref();
       console.log(`已拉起 consumer pid=${child.pid ?? "?"}`);
+      return 0;
+    }
+
+    case "serve": {
+      if (!cfg.api.enabled) {
+        console.error("api.enabled=false：先在 config.yaml 里打开 api.enabled");
+        return 2;
+      }
+      const store = makeStore(cfg);
+      const api = await startApi({ cfg, store, log });
+      console.log(`API 已启动 http://${api.host}:${api.port}`);
+      console.log(`token 文件：${apiTokenPath(cfg)}（请求头 Authorization: Bearer <token>）`);
+      const shutdown = (): void => {
+        void api.close().finally(() => {
+          store.close();
+          process.exit(0);
+        });
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+      return await new Promise<number>(() => { /* 常驻，直到收到信号 */ });
+    }
+
+    case "ensure-serve": {
+      if (!cfg.api.enabled) {
+        console.log("api.enabled=false，跳过");
+        return 0;
+      }
+      const info = readServeInfo(cfg);
+      if (info && isPidAlive(info.pid) && isServeFresh(info)) {
+        console.log(`serve 已在运行 pid=${info.pid}（http://${info.host}:${info.port}）`);
+        return 0;
+      }
+      const cliFile = fileURLToPath(import.meta.url);
+      const args = ["--no-warnings", cliFile, "serve", "--config", cfg.configPath];
+      if (cfg.localPath) args.push("--local", cfg.localPath);
+      const child = spawn(process.execPath, args, { detached: true, stdio: "ignore", windowsHide: true });
+      child.unref();
+      console.log(`已拉起 serve pid=${child.pid ?? "?"}`);
       return 0;
     }
 

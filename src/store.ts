@@ -623,14 +623,15 @@ export class Store {
 
   // ---- query --------------------------------------------------------------
 
-  list(input: { status?: string; type?: string; limit?: number } = {}): TaskRow[] {
+  list(input: { status?: string; type?: string; limit?: number; offset?: number } = {}): TaskRow[] {
     const where: string[] = [];
     const params: Array<string | number> = [];
     if (input.status) { where.push("status = ?"); params.push(input.status); }
     if (input.type) { where.push("type = ?"); params.push(input.type); }
     const sql = `SELECT * FROM tasks ${where.length ? `WHERE ${where.join(" AND ")}` : ""} `
-      + "ORDER BY created_at DESC, id DESC LIMIT ?";
+      + "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?";
     params.push(input.limit ?? 50);
+    params.push(Math.max(0, input.offset ?? 0));
     return this.db.prepare(sql).all(...params) as unknown as TaskRow[];
   }
 
