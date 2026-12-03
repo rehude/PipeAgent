@@ -52,7 +52,7 @@ pipeagent show <任务 id>
 
 ---
 
-## 命令（14 条）
+## 命令（16 条）
 
 | 命令 | 作用 |
 |---|---|
@@ -62,6 +62,8 @@ pipeagent show <任务 id>
 | `remind --at <时间> --text <内容>` | 登记一次性提醒；`--grace 120`（分钟）、`--title`、`--dedupe` |
 | `consume` | 常驻消费；`--once` 跑一轮、`--type a,b`、`--group alert=2,program=1`（覆盖分组额度）、`--concurrency N`（覆盖 agent 池） |
 | `ensure-consumer` | 消费者不在跑就拉起（幂等；给 cronn 每分钟守护用） |
+| `serve` | HTTP API（`api.enabled=true` 才启动；默认 `127.0.0.1:8787`） |
+| `ensure-serve` | API 服务不在跑就拉起（幂等；给 cronn 每分钟守护用） |
 | `list` | 看任务；`--status`、`--type`、`--queue`、`--json` |
 | `show <id>` | 详情 + 事件流 + 下游任务 |
 | `retry <id>` | 手动重跑（同键有未结束任务时会拒绝） |
@@ -70,6 +72,14 @@ pipeagent show <任务 id>
 | `types` | 已注册类型 |
 | `doctor` | 体检：必选项 + 消费者存活 + cronn 里的定时是否存在/启用；`--strict`、`--json` |
 | `config` | 打印解析后的配置（含本机覆盖、cronn 对接、required） |
+
+### HTTP API
+
+`pipeagent serve` 提供 JSON 接口（产任务 / 查询 / 重跑取消 / 直跑 / 提醒 / 统计）。
+token 首次启动生成到 `~/.pipeagent/api-token`，请求头 `Authorization: Bearer <token>`。
+
+- 接口文档（**一个接口一个文档**）：`docs/知识库/pipeagent/接口文档/`
+- 机读描述：`docs/知识库/pipeagent/接口文档/openapi.yaml`
 
 ---
 
