@@ -342,6 +342,7 @@ const NOTIFY_EVENT_DEFAULTS: Record<string, NotifyEventConfig> = {
   failedFirst: { enabled: true, types: ["analyze"] },
   failedFinal: { enabled: true, types: ["*"] },
   report: { enabled: true, types: ["report"] },
+  remind: { enabled: true, types: ["remind"] },
   committed: { enabled: false, types: ["commit"] },
 };
 
@@ -349,14 +350,21 @@ function parseNotify(raw: unknown): NotifyConfig {
   const r = isPlainObject(raw) ? raw : {};
   const rawEvents = isPlainObject(r.events) ? r.events : {};
   const events: Record<string, NotifyEventConfig> = {};
-  for (const [key, def] of Object.entries(NOTIFY_EVENT_DEFAULTS)) {
+  // 默认表先铺底，再并入配置里出现的其他事件。
+  // 只遍历默认表会把「配置写了、表里没有」的事件静默丢掉（remind 就这样丢过一次：
+  // 任务照常跑完，通知判定「未启用」，只在 notifications 落一行 skipped）。
+  const keys = [...new Set([...Object.keys(NOTIFY_EVENT_DEFAULTS), ...Object.keys(rawEvents)])];
+  for (const key of keys) {
+    const def = NOTIFY_EVENT_DEFAULTS[key];
     const v = rawEvents[key];
     if (v === undefined) {
+      if (!def) continue;
       events[key] = { enabled: def.enabled, types: [...def.types] };
       continue;
     }
     if (!isPlainObject(v)) throw new Error(`notify.events.${key} 必须是对象`);
-    let types = [...def.types];
+    // 未知事件没写 types 时按事件名推断，保证「配置了就能收到」
+    let types = def ? [...def.types] : [key];
     if (v.types !== undefined) {
       if (!Array.isArray(v.types)) throw new Error(`notify.events.${key}.types 必须是字符串数组`);
       types = v.types.map((x) => String(x));

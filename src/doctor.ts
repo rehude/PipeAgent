@@ -175,6 +175,33 @@ export function doctorChecks(input: DoctorInput): Check[] {
     checks.push({ level: "ok", title: "通知", detail: `渠道 ${cfg.notify.channels.join(",")}` });
   }
 
+  // ---- 通知事件 ----
+  // 解析层白名单一旦漏键，事件会静默消失（remind 踩过），所以把实际识别到的事件列出来。
+  const evtNames = Object.keys(cfg.notify.events);
+  checks.push({
+    level: "ok",
+    title: "通知事件",
+    detail: `已识别 ${evtNames.length} 个：${evtNames.join(",") || "无"}`
+      + (cfg.notify.enabled ? "" : "；通知总开关关闭"),
+  });
+
+  // 注册了 types.remind，但 notify 层发不出去 → 到点只会落一行 skipped，提前告警
+  if (cfg.types.remind) {
+    const evt = cfg.notify.events.remind;
+    const deliverable = cfg.notify.enabled
+      && evt?.enabled === true
+      && (evt.types.includes("*") || evt.types.includes("remind"))
+      && cfg.notify.channels.length > 0;
+    if (!deliverable) {
+      checks.push({
+        level: "warn",
+        title: "提醒可达性",
+        detail: "注册了 types.remind，但 notify 层发不出去，到点只会记 skipped",
+        hint: "检查 notify.enabled / notify.events.remind（enabled 与 types）/ notify.channels 三处",
+      });
+    }
+  }
+
   // ---- 必须项 ----
   if (cfg.required.length === 0) {
     checks.push({

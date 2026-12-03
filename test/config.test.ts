@@ -76,6 +76,24 @@ test("没有 config.local.yaml 时行为不变", () => {
   assert.equal(cfg.engine.concurrency, 4);
 });
 
+test("notify.events：默认含 remind，配置里的非默认事件也会被解析", () => {
+  const root = tmpRoot();
+  const ws = path.join(root, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const base = path.join(root, "config.yaml");
+  fs.writeFileSync(base, (BASE + `
+notify:
+  events:
+    remind: { enabled: true, types: [remind] }
+    digest: { enabled: true, types: [digest] }
+`).replace("WS", ws.replace(/\\/g, "/")).replace("DATA", path.join(root, "data").replace(/\\/g, "/")), "utf8");
+  const cfg = loadConfig(base);
+  assert.equal(cfg.notify.events.remind?.enabled, true, "remind 不再被白名单丢弃");
+  assert.deepEqual(cfg.notify.events.remind?.types, ["remind"]);
+  assert.deepEqual(cfg.notify.events.digest?.types, ["digest"], "未知事件按配置解析");
+  assert.equal(cfg.notify.events.done?.enabled, true, "默认事件仍在");
+});
+
 test("required 只接受 consume / produce <type>", () => {
   const root = tmpRoot();
   const ws = path.join(root, "ws");

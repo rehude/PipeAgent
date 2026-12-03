@@ -6,7 +6,7 @@ import path from "node:path";
 import { loadConfig, type ResolvedConfig } from "../src/config.ts";
 import { doctorChecks, type Check } from "../src/doctor.ts";
 
-function makeCfg(opts: { required: string[]; cronnConfig?: string } = { required: [] }): ResolvedConfig {
+function makeCfg(opts: { required: string[]; cronnConfig?: string; extra?: string } = { required: [] }): ResolvedConfig {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-doc-"));
   const ws = path.join(root, "ws");
   fs.mkdirSync(path.join(root, "jobs"), { recursive: true });
@@ -22,10 +22,11 @@ data: ${path.join(root, "data").replace(/\\/g, "/")}
 types:
   scan: { executor: program, entry: ./jobs/scan.mjs }
   analyze: { executor: agent, prompt: ./prompts/missing.md }
+  remind: { executor: program, entry: ./jobs/scan.mjs }
 ${cronnPath ? `cronn:\n  config: ${cronnPath.replace(/\\/g, "/")}\n` : ""}
 required:
 ${opts.required.map((r) => `  - "${r}"`).join("\n")}
-`, "utf8");
+${opts.extra ?? ""}`, "utf8");
   return loadConfig(cfgPath);
 }
 
@@ -97,4 +98,20 @@ test("doctor：required 为空 → warn；入口文件缺失 → warn", () => {
   });
   assert.equal(level(checks, "必选项"), "warn");
   assert.equal(level(checks, "类型入口"), "warn");
+});
+
+test("doctor：通知事件被识别；注册了 remind 但事件未启用 → warn", () => {
+  const ok = doctorChecks({
+    cfg: makeCfg({ required: [] }), consumer: null, consumerAlive: false,
+    cronnText: null, cronnJobs: null, fileExists: () => true, now: NOW,
+  });
+  assert.equal(level(ok, "通知事件"), "ok", "已识别事件要列出来");
+  assert.equal(level(ok, "提醒可达性"), "missing", "默认配置下提醒可达，不该告警");
+
+  const broken = doctorChecks({
+    cfg: makeCfg({ required: [], extra: "notify:\n  events:\n    remind: { enabled: false }\n" }),
+    consumer: null, consumerAlive: false, cronnText: null, cronnJobs: null,
+    fileExists: () => true, now: NOW,
+  });
+  assert.equal(level(broken, "提醒可达性"), "warn");
 });

@@ -70,7 +70,7 @@ pipeagent show <任务 id>
 | `cancel <id>` | 取消；running 先中断会话 |
 | `open <id>` | 打印打开该任务会话的命令 |
 | `types` | 已注册类型 |
-| `doctor` | 体检：必选项 + 消费者存活 + cronn 里的定时是否存在/启用；`--strict`、`--json` |
+| `doctor` | 体检：必选项 + 消费者存活 + 通知密钥/事件 + cronn 里的定时是否存在/启用；`--strict`、`--json` |
 | `config` | 打印解析后的配置（含本机覆盖、cronn 对接、required） |
 
 ### HTTP API
@@ -229,7 +229,7 @@ required:                        # doctor 校验
 ## 成本、通知与提交
 
 - **成本**：每次执行（含重试、限流、崩溃）在 `task_runs` 落一行，记美元原值、当时汇率、人民币快照、输入/输出/推理 token、模型、根因；`show <id>` 能看逐次记录。
-- **通知**：`notify-drain` 定时扫「完成 / 失败但未通知」的任务，按 `events → policy → channels` 发送并写 `notifications`；先失败再终态各推一次，`sameBugPerDay` 控制同缺陷当天频率。密钥沿用 `%LOCALAPPDATA%/tapd-bug-bot/notify.json`，配置只写路径。
+- **通知**：`notify-drain` 定时扫「完成 / 失败但未通知」的任务，按 `events → policy → channels` 发送并写 `notifications`；先失败再终态各推一次，`sameBugPerDay` 控制同缺陷当天频率。密钥沿用 `%LOCALAPPDATA%/tapd-bug-bot/notify.json`，配置只写路径。`notify.events` 支持配置里新增的事件键（默认表铺底后合并，不会静默丢弃）；`remind` 在登记阶段就校验可达性，发不出去直接报错。
 - **提交**：分析成功后 `followUps` 产一条 `commit` 任务，只提交该任务 `commitPaths` 内的产物；幂等（消息带 analyze 任务 id）、`serialTypes` 保证串行、只 commit 不 push；`commit-reconcile` 每 30 分钟补孤儿，首跑只建基线不回溯。
 
 ---

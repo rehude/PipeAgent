@@ -148,6 +148,8 @@ code:
   repos: ./repos.json                              # 仓清单（name + branches）
 
 # 通知（事件 → 策略 → 渠道）；密钥仍在旧文件里，配置只写路径
+# events 支持自定义键：默认表（done/failedFirst/failedFinal/report/remind/committed）
+# 铺底后再合并本文件出现的事件；未知事件没写 types 时按事件名推断
 notify:
   enabled: true
   events:

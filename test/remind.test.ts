@@ -25,7 +25,7 @@ const runRemind = remindModule.default;
 
 const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 
-function setup(): { configPath: string; workspace: string; data: string } {
+function setup(extra = ""): { configPath: string; workspace: string; data: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-remind-"));
   const workspace = path.join(root, "workspace");
   const data = path.join(root, "data");
@@ -44,7 +44,7 @@ types:
     timeoutSeconds: 60
     dedupe: "remind:{at}:{text}"
     dedupeScope: ever
-`, "utf8");
+${extra}`, "utf8");
   return { configPath, workspace, data };
 }
 
@@ -104,6 +104,36 @@ test("remind job：迟到超过宽限不推送，正常结束并注明已过期"
     log: () => {},
   });
   assert.match(String(result.result), /已过期/);
+});
+
+test("createReminder：提醒事件未启用时直接报错，不入库", () => {
+  const env = setup(`
+notify:
+  events:
+    remind: { enabled: false, types: [remind] }
+`);
+  const cfg = loadConfig(env.configPath);
+  const store = new Store(cfg.dbPath);
+  assert.throws(
+    () => createReminder(cfg, store, { at: "2026-12-05 09:00", text: "出去玩" }),
+    /notify\.events\.remind 未启用/,
+  );
+  assert.equal(store.list({ type: "remind" }).length, 0, "没有落库");
+  store.close();
+});
+
+test("createReminder：通知总开关关闭时直接报错", () => {
+  const env = setup(`
+notify:
+  enabled: false
+`);
+  const cfg = loadConfig(env.configPath);
+  const store = new Store(cfg.dbPath);
+  assert.throws(
+    () => createReminder(cfg, store, { at: "2026-12-05 09:00", text: "出去玩" }),
+    /notify\.enabled=false/,
+  );
+  store.close();
 });
 
 test("CLI remind：登记一次提醒，run_at 与内容正确", () => {
