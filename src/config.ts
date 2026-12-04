@@ -29,8 +29,113 @@ export type ArtifactConfig = {
   watch: string[];
 };
 
+/**
+ * 内置类型的中文名 / 说明 / 入参。
+ * 目的是让控制台不出现「analyze、notify-drain」这种机器名；
+ * config 里的 `label` / `description` / `payload` 可以逐项覆盖。
+ */
+const TYPE_DEFAULTS: Record<string, {
+  label: string;
+  description: string;
+  payloadHint: string;
+  payloadFields: PayloadField[];
+}> = {
+  scan: {
+    label: "缺陷巡检",
+    description: "定时拉取 TAPD 缺陷，按内容指纹产出「缺陷分析」任务",
+    payloadHint: "巡检由 cron 触发，不需要入参",
+    payloadFields: [],
+  },
+  analyze: {
+    label: "缺陷分析",
+    description: "一条缺陷开一个会话，产出原因分析文档；成功后自动提交",
+    payloadHint: "只需要 TAPD 缺陷号；同一缺陷内容没变时不会重复分析",
+    payloadFields: [{ name: "id", label: "TAPD 缺陷号", required: true, placeholder: "例如 1122334" }],
+  },
+  commit: {
+    label: "提交产物",
+    description: "把某条分析任务产出的文档提交到 git（只 commit，不 push）",
+    payloadHint: "填分析任务 ID；产物路径从该任务读取",
+    payloadFields: [{ name: "analyze_task_id", label: "分析任务 ID", required: true, placeholder: "例如 t_20261204_98bd9b" }],
+  },
+  "commit-reconcile": {
+    label: "提交对账",
+    description: "补齐「分析已完成、但没来得及提交」的孤儿任务",
+    payloadHint: "不需要入参",
+    payloadFields: [],
+  },
+  report: {
+    label: "日报",
+    description: "汇总指定时段的任务与花费并推送",
+    payloadHint: "选择报表时段",
+    payloadFields: [{ name: "slot", label: "时段", placeholder: "yesterday / today / weekly" }],
+  },
+  remind: {
+    label: "定时提醒",
+    description: "到点通过通知渠道推送一条提醒",
+    payloadHint: "建议用右侧「登记提醒」表单，会先校验通知渠道是否可用",
+    payloadFields: [
+      { name: "text", label: "提醒内容", required: true },
+      { name: "at", label: "提醒时间", required: true, placeholder: "2026-12-05 09:00" },
+    ],
+  },
+  "notify-drain": {
+    label: "通知补发",
+    description: "扫描完成/失败但还没通知的任务，补发通知",
+    payloadHint: "不需要入参",
+    payloadFields: [],
+  },
+  "mirror-sync": {
+    label: "代码镜像同步",
+    description: "同步只读代码镜像，供分析任务读代码",
+    payloadHint: "不需要入参",
+    payloadFields: [],
+  },
+  "gread-check": {
+    label: "读代码自检",
+    description: "验证 agent 能通过 gread 读到代码",
+    payloadHint: "不需要入参",
+    payloadFields: [],
+  },
+};
+
+function parsePayloadFields(raw: unknown, fallback: PayloadField[], typeName: string): PayloadField[] {
+  if (!Array.isArray(raw)) return fallback;
+  const out: PayloadField[] = [];
+  for (const item of raw) {
+    const f = (item ?? {}) as Record<string, unknown>;
+    const name = str(f.name);
+    if (!name) throw new Error(`types.${typeName}.payload.fields 里有一项缺少 name`);
+    out.push({
+      name,
+      label: str(f.label, name),
+      required: f.required === true,
+      placeholder: str(f.placeholder),
+    });
+  }
+  return out;
+}
+
+/** payload 的一个入参：有它就渲染成表单，避免让人手写 JSON */
+export type PayloadField = {
+  /** payload 里的字段名 */
+  name: string;
+  /** 界面上的中文名 */
+  label: string;
+  required?: boolean;
+  placeholder?: string;
+};
+
 export type TypeConfig = {
   executor: ExecutorKind;
+  /** 界面展示名（中文）；可用 config 的 label 覆盖，缺省取内置名 */
+  label: string;
+  /** 一句话说明这个类型干什么 */
+  description: string;
+  /** payload 的统一提示（「这个入参是干嘛的」） */
+  payloadHint: string;
+  /** 结构化入参：非空时控制台渲染成表单；为空时退回 JSON 文本域 */
+  payloadFields: PayloadField[];
   /** 并发分组：缺省取 executor（agent / program）；多渠道时按组限流，组名必须在 engine.pools 里有对应额度 */
   group: string;
   /** program 执行器：入口文件（相对配置文件所在目录） */
@@ -84,6 +189,13 @@ export type RuntimeConfig = {
   permissions: string;
 };
 
+/**
+ * 鉴权模式：
+ * - `auto`（默认）：浏览器打开控制台时自动下发 HttpOnly cookie，脚本仍用 Bearer token
+ * - `none`：完全不校验（仅建议在确定只有本机回环访问时使用）
+ */
+export type ApiAuthMode = "auto" | "none";
+
 export type ApiConfig = {
   /** 是否启动 HTTP 服务（默认关；开了才有端口监听） */
   enabled: boolean;
@@ -92,6 +204,10 @@ export type ApiConfig = {
   port: number;
   /** token 文件；空 = <data>/api-token（首次启动自动生成） */
   tokenFile: string;
+  /** 鉴权模式；默认 auto */
+  auth: ApiAuthMode;
+  /** 官方 opencode Web UI 的反代端口：0 = api.port + 1，-1 = 关闭 */
+  uiPort: number;
 };
 
 export type CronnConfig = {
@@ -449,12 +565,21 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
   const types: Record<string, TypeConfig> = {};
   for (const [name, value] of Object.entries(typesRaw)) {
     const t = (value ?? {}) as Record<string, unknown>;
+    const payloadRaw = (t.payload ?? {}) as Record<string, unknown>;
     const executor = str(t.executor);
     if (executor !== "program" && executor !== "agent") {
       throw new Error(`types.${name}.executor 只能是 program 或 agent，当前是：${executor || "空"}`);
     }
     const type: TypeConfig = {
       executor,
+      label: str(t.label, TYPE_DEFAULTS[name]?.label ?? name),
+      description: str(t.description, TYPE_DEFAULTS[name]?.description ?? ""),
+      payloadHint: str(payloadRaw.hint, TYPE_DEFAULTS[name]?.payloadHint ?? ""),
+      payloadFields: parsePayloadFields(
+        payloadRaw.fields,
+        TYPE_DEFAULTS[name]?.payloadFields ?? [],
+        name,
+      ),
       group: str(t.group),
       entry: str(t.entry),
       prompt: str(t.prompt),
@@ -522,6 +647,8 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     host: str(apiRaw.host, "127.0.0.1"),
     port: Math.max(1, Math.floor(num(apiRaw.port, 8787))),
     tokenFile: str(apiRaw.tokenFile) ? expandPath(str(apiRaw.tokenFile)) : "",
+    auth: str(apiRaw.auth, "auto") === "none" ? "none" : "auto",
+    uiPort: Math.floor(num(apiRaw.uiPort, 0)),
   };
 
   const codeRaw = (raw.code ?? {}) as Record<string, unknown>;

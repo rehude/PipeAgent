@@ -7,15 +7,31 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type { ResolvedConfig } from "../config.ts";
 import type { Logger } from "../log.ts";
-import { Store, nowIso } from "../store.ts";
+import { Store, formatTime, nowIso } from "../store.ts";
 import { renderDedupe } from "../prompt.ts";
 import { createReminder } from "../remind.ts";
 import { parseTimeText } from "../time.ts";
-import { collectStats } from "../stats.ts";
+import { collectSeries, collectStats } from "../stats.ts";
+import { handleChatRequest } from "./chat.ts";
+import { startOpenCodeProxy } from "./oc-proxy.ts";
 import { interruptBySavedServer } from "../runtime/opencode.ts";
-import { isConsumerFresh, isPidAlive, readConsumerInfo, serveInfoPath } from "../doctor.ts";
+import { isConsumerFresh, isPidAlive, readConsumerInfo, runDoctor, serveInfoPath } from "../doctor.ts";
 
 const BODY_LIMIT = 1024 * 1024;
+
+/** 控制台静态资源根目录（ui/ 与 src/api/ 同级） */
+const UI_ROOT = path.resolve(fileURLToPath(new URL("../../ui/", import.meta.url)));
+
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
 
 type Ctx = {
   cfg: ResolvedConfig;
@@ -23,6 +39,8 @@ type Ctx = {
   log: Logger;
   token: string;
   startedAt: number;
+  /** opencode 官方 UI 的反代端口；0 = 未启用 */
+  uiPort: number;
 };
 
 export function apiTokenPath(cfg: ResolvedConfig): string {
@@ -54,13 +72,38 @@ function writePresence(cfg: ResolvedConfig, port: number): void {
   } catch { /* 写不进去不影响服务 */ }
 }
 
-function authorized(req: http.IncomingMessage, token: string): boolean {
-  const raw = req.headers.authorization ?? "";
-  const m = /^Bearer\s+(.+)$/i.exec(raw);
-  if (!m) return false;
-  const got = Buffer.from((m[1] ?? "").trim());
-  const want = Buffer.from(token);
-  return got.length === want.length && timingSafeEqual(got, want);
+const COOKIE_NAME = "pipeagent_session";
+
+function readCookie(req: http.IncomingMessage, name: string): string {
+  const raw = req.headers.cookie;
+  if (!raw) return "";
+  for (const part of raw.split(";")) {
+    const i = part.indexOf("=");
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() !== name) continue;
+    const v = part.slice(i + 1).trim();
+    try { return decodeURIComponent(v); } catch { return v; }
+  }
+  return "";
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+/**
+ * 鉴权：脚本用 `Authorization: Bearer`，浏览器用控制台页自动下发的 HttpOnly cookie。
+ * 两者都不走 URL，避免 token 进历史记录 / 日志。
+ */
+function authorized(req: http.IncomingMessage, ctx: Ctx): boolean {
+  if (ctx.cfg.api.auth === "none") return true;
+  const header = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? "");
+  const bearer = header?.[1]?.trim() ?? "";
+  if (bearer && safeEqual(bearer, ctx.token)) return true;
+  const cookie = readCookie(req, COOKIE_NAME);
+  return cookie !== "" && safeEqual(cookie, ctx.token);
 }
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
@@ -105,6 +148,41 @@ function normalizeTime(raw: string, endOfDay = false): string {
   return parseTimeText(raw);
 }
 
+/**
+ * 控制台静态资源：`/` 与 `/ui/*`。
+ * 只做白名单目录内的文件读取，`..` 一律拒绝；这些文件不含密钥，
+ * 因此不需要 token（接口本身仍然全部要求 token）。
+ */
+function resolveUiFile(pathname: string): string | null {
+  let rel: string;
+  if (pathname === "/" || pathname === "/ui") rel = "index.html";
+  else if (pathname.startsWith("/ui/")) rel = pathname.slice(4) || "index.html";
+  else return null;
+  const abs = path.resolve(UI_ROOT, rel);
+  if (abs !== UI_ROOT && !abs.startsWith(UI_ROOT + path.sep)) return null;
+  return abs;
+}
+
+function sendStatic(res: http.ServerResponse, file: string, headers: Record<string, string> = {}): boolean {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return false;
+  }
+  if (!stat.isFile()) return false;
+  res.writeHead(200, {
+    "content-type": MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream",
+    "content-length": String(stat.size),
+    // 前端是活文件，改了就要生效；代价只是每次多读几 KB
+    "cache-control": "no-cache",
+    ...headers,
+  });
+  fs.createReadStream(file).on("error", () => res.end()).pipe(res);
+  return true;
+}
+
+
 /** 启动 HTTP 服务；port=0 时由系统分配（测试用） */
 export async function startApi(opts: {
   cfg: ResolvedConfig;
@@ -112,10 +190,10 @@ export async function startApi(opts: {
   log: Logger;
   host?: string;
   port?: number;
-}): Promise<{ host: string; port: number; token: string; close: () => Promise<void> }> {
+}): Promise<{ host: string; port: number; token: string; uiPort: number; close: () => Promise<void> }> {
   const token = ensureApiToken(opts.cfg);
   const host = opts.host ?? opts.cfg.api.host;
-  const ctx: Ctx = { cfg: opts.cfg, store: opts.store, log: opts.log, token, startedAt: Date.now() };
+  const ctx: Ctx = { cfg: opts.cfg, store: opts.store, log: opts.log, token, startedAt: Date.now(), uiPort: 0 };
 
   const server = http.createServer((req, res) => {
     void handle(req, res, ctx).catch((e) => {
@@ -135,12 +213,26 @@ export async function startApi(opts: {
   writePresence(opts.cfg, port);
   const timer = setInterval(() => writePresence(opts.cfg, port), 15_000);
 
+  // 官方 opencode Web UI 的反代（默认 api.port + 1；api.uiPort=-1 关闭）
+  const wantUi = opts.cfg.api.uiPort < 0 ? 0 : (opts.cfg.api.uiPort || port + 1);
+  let ui: Awaited<ReturnType<typeof startOpenCodeProxy>> | null = null;
+  if (wantUi && wantUi !== port) {
+    try {
+      ui = await startOpenCodeProxy({ cfg: opts.cfg, log: opts.log, token, host, port: wantUi });
+      ctx.uiPort = ui.port;
+    } catch (e) {
+      opts.log.warn(`对话界面代理未启动（端口 ${wantUi}）：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   return {
     host,
     port,
     token,
+    uiPort: ui?.port ?? 0,
     close: async () => {
       clearInterval(timer);
+      if (ui) await ui.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       try {
         const p = serveInfoPath(opts.cfg);
@@ -156,8 +248,54 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, ctx: 
   const method = req.method ?? "GET";
   const p = url.pathname.replace(/\/+$/, "") || "/";
 
-  if (!authorized(req, ctx.token)) {
-    fail(res, 401, "unauthorized", "缺少或错误的 Authorization: Bearer <token>");
+  // 控制台静态资源：不需要凭据（不含任何密钥），但会顺手下发会话 cookie，
+  // 让浏览器打开页面即已登录；接口本身仍然鉴权。
+  if (method === "GET") {
+    const file = resolveUiFile(p);
+    if (file) {
+      const headers: Record<string, string> = {};
+      if (ctx.cfg.api.auth !== "none") {
+        headers["set-cookie"] = `${COOKIE_NAME}=${encodeURIComponent(ctx.token)};`
+          + " Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000";
+      }
+      if (sendStatic(res, file, headers)) return;
+      fail(res, 404, "not_found", `静态文件不存在：${p}`);
+      return;
+    }
+  }
+
+  if (!authorized(req, ctx)) {
+    fail(res, 401, "unauthorized", "缺少或错误的凭据（Authorization: Bearer 或控制台会话 cookie）");
+    return;
+  }
+
+  // 打开 opencode 官方 UI：先校验我们的凭据，再 302 到反代并带上一次性 k
+  if (method === "GET" && p === "/chat/open") {
+    if (!ctx.uiPort) {
+      fail(res, 503, "ui_disabled", "对话界面代理未启动：端口可能被占用（可用 api.uiPort 指定或 -1 关闭）");
+      return;
+    }
+    const hostHeader = String(req.headers.host ?? "");
+    const hostname = hostHeader.startsWith("[")
+      ? hostHeader.slice(0, hostHeader.indexOf("]") + 1)
+      : (hostHeader.includes(":") ? hostHeader.slice(0, hostHeader.lastIndexOf(":")) : hostHeader);
+    const target = `http://${hostname || "127.0.0.1"}:${ctx.uiPort}/?k=${encodeURIComponent(ctx.token)}`;
+    res.writeHead(302, { location: target, "cache-control": "no-store" });
+    res.end();
+    return;
+  }
+
+  // 对话面板：包一层 opencode 的会话接口（统一鉴权、限定工作区、隐藏 serve 密码）
+  const chat = await handleChatRequest({
+    cfg: ctx.cfg,
+    log: ctx.log,
+    method,
+    pathname: p,
+    url,
+    readBody: () => readJson(req),
+  });
+  if (chat) {
+    json(res, chat.status, chat.body);
     return;
   }
 
@@ -185,12 +323,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, ctx: 
     json(res, 200, {
       items: Object.entries(ctx.cfg.types).map(([name, t]) => ({
         name,
+        label: t.label,
+        description: t.description,
         executor: t.executor,
         group: t.group || t.executor,
         enabled: t.enabled,
         timeoutSeconds: t.timeoutSeconds,
         dedupe: t.dedupe,
         followUps: t.followUps,
+        payloadHint: t.payloadHint,
+        payloadFields: t.payloadFields,
       })),
     });
     return;
@@ -249,13 +391,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, ctx: 
     const offsetRaw = Number(url.searchParams.get("offset") ?? 0);
     const limit = Math.min(500, Math.max(1, Number.isFinite(limitRaw) ? limitRaw : 50));
     const offset = Math.max(0, Number.isFinite(offsetRaw) ? offsetRaw : 0);
-    const items = ctx.store.list({
+    const filter = {
       status: url.searchParams.get("status") ?? undefined,
       type: url.searchParams.get("type") ?? undefined,
-      limit,
-      offset,
-    });
-    json(res, 200, { items, limit, offset });
+      q: url.searchParams.get("q") ?? undefined,
+    };
+    const items = ctx.store.list({ ...filter, limit, offset });
+    json(res, 200, { items, limit, offset, total: ctx.store.count(filter) });
+    return;
+  }
+
+  if (p === "/events" && method === "GET") {
+    const raw = Number(url.searchParams.get("limit") ?? 50);
+    const limit = Math.min(500, Math.max(1, Number.isFinite(raw) ? raw : 50));
+    json(res, 200, { items: ctx.store.recentEvents(limit) });
     return;
   }
 
@@ -406,6 +555,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, ctx: 
     } finally {
       db.close();
     }
+    return;
+  }
+
+  if (p === "/stats/series" && method === "GET") {
+    const raw = Number(url.searchParams.get("days") ?? 14);
+    const days = Math.min(90, Math.max(1, Number.isFinite(raw) ? Math.floor(raw) : 14));
+    const to = nowIso();
+    const midnight = new Date(`${to.slice(0, 10)}T00:00:00`).getTime();
+    const from = formatTime(new Date(midnight - (days - 1) * 86_400_000));
+    const db = new DatabaseSync(ctx.cfg.dbPath);
+    try {
+      json(res, 200, { days, window: { from, to }, items: collectSeries(db, from, to) });
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (p === "/doctor" && method === "GET") {
+    json(res, 200, { checks: await runDoctor(ctx.cfg) });
     return;
   }
 

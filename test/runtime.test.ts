@@ -84,7 +84,7 @@ function fakeCfg(root: string): ResolvedConfig {
     firstRun: { mode: "since", sinceDays: 7 },
     runtime: { kind: "opencode", port: 1, model: "deepseek/deepseek-flash", permissions: "opencode.json" },
     cronn: { config: "", api: "" },
-    api: { enabled: false, host: "127.0.0.1", port: 8787, tokenFile: "" },
+    api: { enabled: false, host: "127.0.0.1", port: 8787, tokenFile: "", auth: "auto", uiPort: 0 },
     notify: {
       enabled: false,
       events: {},

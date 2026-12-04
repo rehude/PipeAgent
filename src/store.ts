@@ -623,16 +623,38 @@ export class Store {
 
   // ---- query --------------------------------------------------------------
 
-  list(input: { status?: string; type?: string; limit?: number; offset?: number } = {}): TaskRow[] {
-    const where: string[] = [];
-    const params: Array<string | number> = [];
-    if (input.status) { where.push("status = ?"); params.push(input.status); }
-    if (input.type) { where.push("type = ?"); params.push(input.type); }
-    const sql = `SELECT * FROM tasks ${where.length ? `WHERE ${where.join(" AND ")}` : ""} `
+  list(input: { status?: string; type?: string; q?: string; limit?: number; offset?: number } = {}): TaskRow[] {
+    const { where, params } = taskFilter(input);
+    const sql = `SELECT * FROM tasks ${where} `
       + "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?";
     params.push(input.limit ?? 50);
     params.push(Math.max(0, input.offset ?? 0));
     return this.db.prepare(sql).all(...params) as unknown as TaskRow[];
+  }
+
+  /** 与 list 同口径的总数（分页组件用） */
+  count(input: { status?: string; type?: string; q?: string } = {}): number {
+    const { where, params } = taskFilter(input);
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM tasks ${where}`).get(...params) as
+      | { n?: number }
+      | undefined;
+    return Number(row?.n ?? 0);
+  }
+
+  /** 最近事件（活动流）：带任务类型/标题，省掉逐条查详情 */
+  recentEvents(limit = 50): Array<{
+    id: number; task_id: string; at: string; kind: string; message: string;
+    type: string; title: string; status: string;
+  }> {
+    return this.db.prepare(`
+      SELECT e.id, e.task_id, e.at, e.kind, e.message,
+             COALESCE(t.type,'') type, COALESCE(t.title,'') title, COALESCE(t.status,'') status
+        FROM task_events e LEFT JOIN tasks t ON t.id = e.task_id
+       ORDER BY e.id DESC LIMIT ?
+    `).all(limit) as unknown as Array<{
+      id: number; task_id: string; at: string; kind: string; message: string;
+      type: string; title: string; status: string;
+    }>;
   }
 
   /** 队列视图：按认领顺序 */
@@ -667,6 +689,24 @@ export class Store {
     return this.db.prepare("SELECT * FROM tasks WHERE parent_id = ? ORDER BY created_at ASC")
       .all(parentId) as unknown as TaskRow[];
   }
+}
+
+/** list / count 共用：状态、类型、关键词（id / 标题 / payload） */
+function taskFilter(input: { status?: string; type?: string; q?: string }): {
+  where: string;
+  params: Array<string | number>;
+} {
+  const where: string[] = [];
+  const params: Array<string | number> = [];
+  if (input.status) { where.push("status = ?"); params.push(input.status); }
+  if (input.type) { where.push("type = ?"); params.push(input.type); }
+  const q = (input.q ?? "").trim();
+  if (q) {
+    const like = `%${q}%`;
+    where.push("(id LIKE ? OR title LIKE ? OR payload LIKE ?)");
+    params.push(like, like, like);
+  }
+  return { where: where.length ? `WHERE ${where.join(" AND ")}` : "", params };
 }
 
 function newTaskId(): string {

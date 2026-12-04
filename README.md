@@ -92,11 +92,16 @@ node bin/pipeagent.mjs gateway fake       # 不连企微，终端里手动对话
 
 ### HTTP API
 
-`pipeagent serve` 提供 JSON 接口（产任务 / 查询 / 重跑取消 / 直跑 / 提醒 / 统计）。
-token 首次启动生成到 `~/.pipeagent/api-token`，请求头 `Authorization: Bearer <token>`。
+`pipeagent serve` 提供 JSON 接口（产任务 / 查询 / 重跑取消 / 直跑 / 提醒 / 统计 / 诊断）。
+token 首次启动生成到 `~/.pipeagent/api-token`，脚本用请求头 `Authorization: Bearer <token>`；
+浏览器打开控制台会自动拿到 HttpOnly 会话 cookie，不用再填 token（`api.auth: auto` 默认，
+`none` 表示完全不校验）。
 
 - 接口文档（**一个接口一个文档**）：`docs/知识库/pipeagent/接口文档/`
 - 机读描述：`docs/知识库/pipeagent/接口文档/openapi.yaml`
+- 控制台：`http://127.0.0.1:8787/ui/`（同源静态页，默认进「对话」页；源码在 `ui/`；方案见 `docs/知识库/pipeagent/前端方案.md`）
+- 对话：控制台内嵌 **opencode 官方 Web UI**，经 `GET /chat/open` 换一次性 token 后由 loopback 反代
+  （`api.uiPort`，默认 `port+1`）托管；`GET/POST /chat/sessions…` 是给脚本用的会话 API（见 `对话.md`）
 
 ---
 
@@ -285,6 +290,7 @@ src/
 tools/gread.mjs       模型读代码的唯一入口（只读 mirror，repo@sha:file:line）
 jobs/                 内置任务：scan / mirror-sync / daily-report / notify-drain / commit / commit-reconcile
 jobs/lib/             通知三层（notify/）与本机用量（usage.mjs）
+ui/                   控制台静态页（index.html / style.css / app.js；由 src/api/server.ts 托管）
 scripts/              一次性迁移（migrate-fingerprint.mjs）
 prompts/              提示词模板
 test/                 node:test

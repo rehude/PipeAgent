@@ -413,7 +413,12 @@ async function main(): Promise<number> {
       }
       const store = makeStore(cfg);
       const api = await startApi({ cfg, store, log });
+      const shownHost = api.host === "0.0.0.0" ? "127.0.0.1" : api.host;
       console.log(`API 已启动 http://${api.host}:${api.port}`);
+      console.log(`控制台：http://${shownHost}:${api.port}/ui/`);
+      if (api.uiPort) {
+        console.log(`对话界面：http://${shownHost}:${api.uiPort}/（opencode 官方 UI，从控制台「对话」进入）`);
+      }
       console.log(`token 文件：${apiTokenPath(cfg)}（请求头 Authorization: Bearer <token>）`);
       const shutdown = (): void => {
         void api.close().finally(() => {
