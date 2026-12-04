@@ -10,6 +10,12 @@ export type Session = {
   lastActiveAt: string;
   /** 串行队列：同一会话的消息按到达顺序处理 */
   chain: Promise<void>;
+  /** /stop 用：generation 变化后，排队中的旧任务直接跳过 */
+  generation: number;
+  /** 当前正在跑的任务；没有则为空 */
+  current?: AbortController;
+  /** 排队中（不含正在跑）的任务数 */
+  pending: number;
 };
 
 /** 目录不存在就建出来——本轮不把「目录不存在」当错误 */
@@ -38,6 +44,8 @@ export class SessionStore {
       createdAt: text,
       lastActiveAt: text,
       chain: Promise.resolve(),
+      generation: 0,
+      pending: 0,
     };
     this.sessions.set(id, session);
     return session;
@@ -77,15 +85,18 @@ export function enqueue(session: Session, job: () => Promise<void>): void {
   session.chain = next;
 }
 
-export type CommandOutcome = { handled: true; text: string } | { handled: false };
+export type CommandOutcome =
+  | { handled: true; text: string; command?: "help" | "dir" | "new" }
+  | { handled: false };
 
 const HELP = [
   "可用命令：",
   "/dir            查看当前目录",
-  "/new <绝对路径>  切换目录（不存在会自动创建；不带参数回默认目录）",
+  "/new <绝对路径>  切换目录并重置上下文（不存在会自动创建；不带参数回默认目录）",
+  "/stop           停止当前任务并清空排队",
   "/help           看这份说明",
   "",
-  "其余文本直接交给当前处理器。",
+  "其余文本直接交给当前处理器（opencode 对话）。",
 ].join("\n");
 
 /**
@@ -101,10 +112,11 @@ export function handleSessionCommand(store: SessionStore, session: Session, text
 
   switch (cmd) {
     case "/help":
-      return { handled: true, text: HELP };
+      return { handled: true, command: "help", text: HELP };
     case "/dir":
       return {
         handled: true,
+        command: "dir",
         text: `目录：${session.dir}\n会话建于：${session.createdAt}\n默认目录：${store.defaultDir}`,
       };
     case "/new": {
@@ -114,7 +126,7 @@ export function handleSessionCommand(store: SessionStore, session: Session, text
       }
       const { dir, created } = prepareDir(target);
       store.reset(session.id, dir);
-      return { handled: true, text: created ? `已切换到 ${dir}（新建）` : `已切换到 ${dir}` };
+      return { handled: true, command: "new", text: created ? `已切换到 ${dir}（新建）` : `已切换到 ${dir}` };
     }
     default:
       return { handled: true, text: `未知命令：${cmd}\n\n${HELP}` };

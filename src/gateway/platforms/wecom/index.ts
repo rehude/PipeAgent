@@ -9,7 +9,7 @@ import { WecomReplier, pushChatId } from "./reply.ts";
 const WELCOME = [
   "你好，我是 pipeagent 的助手。",
   "",
-  "直接发消息即可；/dir 看当前目录，/new <绝对路径> 切目录，/help 看命令。",
+  "直接发消息即可；/dir 看当前目录，/new <绝对路径> 切目录，/stop 停止当前任务，/help 看命令。",
 ].join("\n");
 
 type FrameBody = {
@@ -27,6 +27,11 @@ function bodyOf(frame: unknown): FrameBody {
 
 function toChatType(v: unknown): ChatType {
   return v === "group" ? "group" : "single";
+}
+
+/** 群消息形如 `@小米粒 你好`；只剥开头第一个 @，正文里的 @ 不动 */
+export function stripGroupMention(text: string): string {
+  return text.replace(/^\s*@[^\s@]+\s*/, "").trimStart();
 }
 
 export function createWecomPlatform(
@@ -69,12 +74,15 @@ export function createWecomPlatform(
       const b = bodyOf(frame);
       const msgtype = String(b.msgtype ?? "");
       const mediaType = msgtype === "text" ? undefined : msgtype || "unknown";
+      const chatType = toChatType(b.chattype);
+      const rawText = String(b.text?.content ?? "");
+      const text = mediaType ? "" : chatType === "group" ? stripGroupMention(rawText) : rawText;
       const msg: InboundMessage = {
         platform: "wecom",
         chatId: pushChatId(frame) || "unknown",
-        chatType: toChatType(b.chattype),
+        chatType,
         userId: String(b.from?.userid ?? ""),
-        text: mediaType ? "" : String(b.text?.content ?? ""),
+        text,
         mediaType,
         receivedAt: nowText(),
         raw: frame,

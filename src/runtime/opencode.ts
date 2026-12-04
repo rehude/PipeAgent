@@ -375,21 +375,37 @@ export class OpenCodeRuntime {
     return JSON.parse(text) as T;
   }
 
-  async createSession(input: { title: string; model: string }): Promise<string> {
+  async createSession(input: { title: string; model: string; directory?: string; agent?: string }): Promise<string> {
     const [providerID, id] = input.model.split("/");
     if (!providerID || !id) throw new Error(`模型格式必须是 provider/model，当前：${input.model || "空"}`);
-    const res = await this.call<{ data?: { id?: string } }>("POST", "/api/session", {
+    const body: Record<string, unknown> = {
       title: input.title,
-      location: { directory: this.cfg.workspace },
+      location: { directory: input.directory ?? this.cfg.workspace },
       model: { providerID, id },
-    });
+    };
+    if (input.agent) body.agent = input.agent;
+    const res = await this.call<{ data?: { id?: string } }>("POST", "/api/session", body);
     const sid = res.data?.id;
     if (!sid) throw new Error(`创建会话失败：${JSON.stringify(res).slice(0, 200)}`);
     return sid;
   }
 
-  async prompt(sessionId: string, text: string): Promise<void> {
-    await this.promptWithId(sessionId, text);
+  /** 绑定恢复前确认会话还在；404 视为不存在，其它错误（serve 不可用）向上抛 */
+  async sessionExists(sessionId: string): Promise<boolean> {
+    try {
+      const res = await this.call<{ data?: { id?: string } }>("GET", `/api/session/${sessionId}`, undefined, 10_000);
+      return Boolean(res.data?.id);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/\b404\b/.test(msg)) return false;
+      throw e;
+    }
+  }
+
+  /** 共享 serve 是否已加载指定 agent（gateway 启动校验用） */
+  async hasAgent(name: string): Promise<boolean> {
+    const res = await this.call<{ data?: Array<{ id?: string }> }>("GET", "/api/agent", undefined, 10_000);
+    return (res.data ?? []).some((a) => a.id === name);
   }
 
   /** 写入 prompt，返回这条消息的 id（用于对事件流里的 inbox.delivered） */
@@ -403,6 +419,10 @@ export class OpenCodeRuntime {
     if (opts?.id) body.id = opts.id;
     const res = await this.call<{ data?: { id?: string } }>("POST", `/api/session/${sessionId}/prompt`, body, 90_000);
     return res.data?.id ?? "";
+  }
+
+  async prompt(sessionId: string, text: string): Promise<void> {
+    await this.promptWithId(sessionId, text);
   }
 
   /** 系统通知：模型会当成用户输入读到，但界面上标成 synthetic。默认排队，不打断正在跑的轮次 */
@@ -583,13 +603,45 @@ export class OpenCodeRuntime {
     }
   }
 
-  /** 轮询到「稳定完成」：不是活跃 + 待处理为空 + 连续两次 */
-  async waitForResult(sessionId: string, timeoutMs: number, pollMs = 3000): Promise<RunResult> {
+  /**
+   * 轮询到「稳定完成」：不是活跃 + 待处理为空 + 连续两次。
+   * since > 0 时只认这个时间点之后的 assistant 消息，避免多轮会话拿到上一轮结果。
+   */
+  async waitForResult(
+    sessionId: string,
+    timeoutMs: number,
+    third: number | { since?: number; signal?: AbortSignal; pollMs?: number } = 3000,
+  ): Promise<RunResult> {
+    const opts = typeof third === "number" ? { pollMs: third } : third;
+    const pollMs = opts.pollMs ?? 3000;
+    const since = opts.since ?? 0;
+    const signal = opts.signal;
     const t0 = Date.now();
     let outcome = "";
     let stable = 0;
+    let fresh = since <= 0;
+    let idleWithoutFresh = 0;
+
+    const aborted = async (): Promise<RunResult> => {
+      await this.interrupt(sessionId);
+      let cost = 0;
+      let tokens = zeroTokens();
+      let model = "";
+      try {
+        const s = await this.session(sessionId);
+        cost = s.cost;
+        tokens = s.tokens;
+        model = s.model;
+      } catch { /* 读不到就记 0 */ }
+      return { status: "timeout", outcome: "", text: "", cost, tokens, model, messages: [] };
+    };
+
+    if (signal?.aborted) return await aborted();
+
     while (Date.now() - t0 < timeoutMs) {
       await sleep(pollMs);
+      if (signal?.aborted) return await aborted();
+
       let s: { outcome: string; cost: number; tokens: TokenUsage; model: string };
       try {
         s = await this.session(sessionId);
@@ -598,6 +650,36 @@ export class OpenCodeRuntime {
         stable = 0;
         continue;
       }
+
+      // 本轮至少出现一条新的 assistant 消息，才允许看 outcome；
+      // prompt 刚发出时 outcome 还是上一轮的，不能直接收尾。
+      if (!fresh) {
+        try {
+          const msgs = await this.messages(sessionId);
+          fresh = msgs.some((m) => m.type === "assistant" && (m.time?.created ?? 0) >= since);
+        } catch {
+          stable = 0;
+          continue;
+        }
+      }
+
+      if (!fresh) {
+        let active: Set<string>;
+        let pending: unknown[];
+        try {
+          [active, pending] = await Promise.all([this.activeSessions(), this.inbox(sessionId)]);
+        } catch {
+          stable = 0;
+          continue;
+        }
+        const idle = !active.has(sessionId) && pending.length === 0;
+        idleWithoutFresh = idle ? idleWithoutFresh + 1 : 0;
+        // 连续两轮既没有新消息也不活跃：prompt 没产生本轮回复
+        if (idle && s.outcome && idleWithoutFresh >= 2) break;
+        stable = 0;
+        continue;
+      }
+
       if (!s.outcome) { stable = 0; continue; }
 
       let active: Set<string>;
@@ -633,7 +715,9 @@ export class OpenCodeRuntime {
     await sleep(1000);
     const messages = await this.messages(sessionId);
     const s = await this.session(sessionId);
-    const stops = messages.filter((m) => m.type === "assistant" && m.finish === "stop");
+    const stops = messages.filter(
+      (m) => m.type === "assistant" && m.finish === "stop" && (since <= 0 || (m.time?.created ?? 0) >= since),
+    );
     const finalMsg = stops.reduce<ChatMessage | undefined>((best, m) => {
       if (!best) return m;
       return (m.time?.created ?? 0) >= (best.time?.created ?? 0) ? m : best;

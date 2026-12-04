@@ -151,9 +151,14 @@ function help(): void {
   serve                     HTTP API 服务（api.enabled=true 才启动；127.0.0.1:8787）
   ensure-serve              API 服务不在跑就拉起（给 cronn 每分钟守护用，幂等）
   mcp                       MCP stdio 服务：给 opencode agent 提供 会话列表 / 看回答 / 写 prompt
-  gateway [平台]            IM 网关：前台常驻收消息（默认 wecom；Ctrl+C 退出）
+  gateway [平台]            IM 网关：前台常驻收消息（默认 opencode 对话；Ctrl+C 退出）
       --dir <目录>          临时覆盖会话默认目录（不写盘）
       --dry-run             只校验凭证与配置，不连接
+  gateway start [平台]      后台常驻（不占终端；日志写 logDir）
+  gateway status [平台]     查看后台运行状态（--json）
+  gateway stop [平台]       优雅停止（最多等 10 秒）
+  gateway restart [平台]    stop + start
+  ensure-gateway            不在跑就拉起（给 cronn 每分钟守护用，幂等）
   list                      看任务（--status --type --limit --queue --json）
   show <id>                 任务详情 + 事件流 + 下游任务
   retry <id>                手动重跑
@@ -233,7 +238,8 @@ async function main(): Promise<number> {
     return 2;
   }
 
-  const needsConsole = cmd === "consume" || cmd === "run" || cmd === "run-one" || cmd === "gateway";
+  const backgroundGateway = cmd === "gateway" && has(raw, "background");
+  const needsConsole = cmd === "consume" || cmd === "run" || cmd === "run-one" || (cmd === "gateway" && !backgroundGateway);
   const log = new Logger(cfg.logDir, { quiet: !needsConsole, keepDays: cfg.log.keepDays });
 
   switch (cmd) {
@@ -456,11 +462,29 @@ async function main(): Promise<number> {
     }
 
     case "gateway": {
+      const sub = raw.pos[1];
+      if (sub === "start" || sub === "stop" || sub === "status" || sub === "restart") {
+        const { runLifecycle } = await import("./gateway/lifecycle.ts");
+        return await runLifecycle(cfg, sub, {
+          platform: raw.pos[2],
+          dir: opt(raw, "dir"),
+          json: has(raw, "json"),
+          cliFile: fileURLToPath(import.meta.url),
+        }, log);
+      }
       const { runGateway } = await import("./gateway/index.ts");
       return await runGateway(cfg, {
         platform: raw.pos[1],
         dir: opt(raw, "dir"),
         dryRun: has(raw, "dry-run"),
+        background: backgroundGateway,
+      }, log);
+    }
+
+    case "ensure-gateway": {
+      const { runLifecycle } = await import("./gateway/lifecycle.ts");
+      return await runLifecycle(cfg, "ensure", {
+        cliFile: fileURLToPath(import.meta.url),
       }, log);
     }
 

@@ -64,7 +64,9 @@ pipeagent show <任务 id>
 | `ensure-consumer` | 消费者不在跑就拉起（幂等；给 cronn 每分钟守护用） |
 | `serve` | HTTP API（`api.enabled=true` 才启动；默认 `127.0.0.1:8787`） |
 | `ensure-serve` | API 服务不在跑就拉起（幂等；给 cronn 每分钟守护用） |
-| `gateway [平台]` | IM 网关：前台常驻收消息（默认 `wecom`，`fake` 用于本地验证）；`--dir`、`--dry-run` |
+| `gateway [平台]` | IM 网关：前台常驻（默认 `opencode` 对话；`fake` 用于本地验证）；`--dir`、`--dry-run` |
+| `gateway start/status/stop/restart [平台]` | 后台常驻管理；`status --json`；日志写 `<logDir>`，不新增监听端口 |
+| `ensure-gateway` | 网关不在跑就拉起（幂等；给 cronn 每分钟守护用） |
 | `list` | 看任务；`--status`、`--type`、`--queue`、`--json` |
 | `show <id>` | 详情 + 事件流 + 下游任务 |
 | `retry <id>` | 手动重跑（同键有未结束任务时会拒绝） |
@@ -79,15 +81,23 @@ pipeagent show <任务 id>
 ```bash
 set WECOM_BOT_ID=xxx
 set WECOM_SECRET=xxx
-node bin/pipeagent.mjs gateway            # 前台常驻；Ctrl+C 退出
-node bin/pipeagent.mjs gateway --dry-run  # 只校验凭证与配置
-node bin/pipeagent.mjs gateway fake       # 不连企微，终端里手动对话
+node bin/pipeagent.mjs gateway                    # 前台常驻；Ctrl+C 退出
+node bin/pipeagent.mjs gateway --dry-run          # 只校验凭证与配置
+node bin/pipeagent.mjs gateway fake               # 不连企微，终端里手动对话
+
+node bin/pipeagent.mjs gateway start              # 后台常驻；关终端不影响收发
+node bin/pipeagent.mjs gateway status             # 看 pid / 运行时长 / 日志 / 统计（--json）
+node bin/pipeagent.mjs gateway stop               # 优雅停止，最多等 10 秒
+node bin/pipeagent.mjs gateway restart            # stop + start
+node bin/pipeagent.mjs ensure-gateway             # 不在跑就拉起（cronn 用）
 ```
 
-- 配置只有 `gateway.defaultDir` 与 `platforms.wecom.botId/secret` 三项有意义，其余默认；见 `config.example.yaml`。
-- 一个 bot 多会话：单聊 / 群聊各自一条会话，目录挂在会话上。会话内 `/dir`、`/new <绝对路径>`、`/help`。
-- 群聊消息的文本会带「@机器人名」前缀（如 `@小米粒 你好`），当前原样交给 handler。
-- 与任务链路完全独立：不产任务、不读库、不碰 opencode。同一个 botId 只允许一个实例（锁在 `<data>/gateway-<平台>.lock`）。
+- 默认 `gateway.handler: opencode`：一个企微会话对应一个连续 opencode 会话，目录挂在会话上；`echo` / `help` / `dir` 保留用于回退。
+- 会话内命令：`/dir`、`/new <绝对路径>`（切目录并重置上下文）、`/stop`（中断当前并清空排队）、`/help`。
+- 群消息在平台层剥掉「@机器人名 」前缀，handler 只看到正文；群内多人共享同一个群会话上下文。
+- 与任务链路**共用同一个 opencode serve / DB**，不另起第二个 serve；gateway 会话通过 `agents.gateway` 放开权限，任务链路默认 agent 不变。
+- gateway 本身不监听端口（出站 WebSocket）；后台 `stop` 不会停共享 serve。同一个 botId 只允许一个实例（锁在 `<data>/gateway-<平台>.lock`）。
+- 状态：`<data>/gateway-<平台>.state.json`；停止标记：`<data>/gateway-<平台>.stop`；日志：`<logDir>/pipeagent-YYYY-MM-DD.log`。
 - 退出码：`0` 正常、`2` 配置/凭证、`3` 被踢或连接不可恢复、`4` 已有实例在跑。
 
 ### HTTP API
@@ -102,6 +112,36 @@ token 首次启动生成到 `~/.pipeagent/api-token`，脚本用请求头 `Autho
 - 控制台：`http://127.0.0.1:8787/ui/`（同源静态页，默认进「对话」页；源码在 `ui/`；方案见 `docs/知识库/pipeagent/前端方案.md`）
 - 对话：控制台内嵌 **opencode 官方 Web UI**，经 `GET /chat/open` 换一次性 token 后由 loopback 反代
   （`api.uiPort`，默认 `port+1`）托管；`GET/POST /chat/sessions…` 是给脚本用的会话 API（见 `对话.md`）
+
+### MCP（给 agent 用）
+
+`pipeagent mcp` 起一个 MCP stdio 服务，把三个工具给任意 opencode 会话：
+
+| 工具 | 作用 |
+|---|---|
+| `sessions_list` | 列最近的会话（id / 状态 / 目录 / 标题） |
+| `session_answer` | 读某个会话最近 N 条 assistant 回答（只读） |
+| `session_prompt` | 往某个会话写一条 prompt（默认 `queue`，不等回答） |
+
+接入方式：在项目的 `opencode.json` 里登记 local server，例如
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "pipeagent": {
+        "type": "local",
+        "command": ["node", "D:/bugBot/pipeagent/bin/pipeagent.mjs", "mcp",
+                    "--config", "D:/bugBot/pipeagent/config.yaml"],
+        "protocol": "legacy",
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+方案与验证：`docs/知识库/pipeagent/迭代/2026-12-跨会话对话/`。
 
 ---
 
@@ -273,11 +313,15 @@ src/
   fx.ts               美元→人民币汇率（缓存 + 兜底）
   adapters/tapd.ts    TAPD 只读取数 + 内容指纹
   runtime/opencode.ts opencode 运行时（serve 复用 + 稳定收尾）
-  gateway/            IM 网关（与任务链路无关）
-    index.ts          起平台 → 分发消息 → 会话/处理器 → 优雅退出（按 botId 单实例）
+  gateway/            IM 网关（共享同一个 opencode serve）
+    index.ts          起平台 → 分发消息 → 会话/处理器 → 进度 → 优雅退出（按 botId 单实例）
     platform.ts       Platform 契约 + 注册表
-    session.ts        会话表（chatId → 目录）与 /dir /new /help
+    session.ts        会话表（chatId → 目录）与 /dir /new /help /stop
+    runs.ts           单会话运行队列（串行、排队、/stop 清队列）
     handler.ts        消息处理契约 + 内置 echo / help / dir / boom
+    handlers/opencode.ts  opencode 对话 handler（会话绑定、等待、进度、错误归一）
+    bindings.ts       chatKey → opencode sessionId 映射（落 <data>/gateway-opencode-sessions.json）
+    lifecycle.ts      后台 start / stop / status / restart / ensure（state/stop 文件）
     config.ts         gateway 段解析、默认值、凭证与脱敏
     lock.ts           按 botId 的单实例锁
     text.ts           字节截断 / 预览 / 时间格式

@@ -18,6 +18,17 @@ export type WecomPlatformConfig = {
   rateLimitPerMinute: number;
 };
 
+export type GatewayOpenCodeConfig = {
+  /** 空 = 用 runtime.model */
+  model: string;
+  /** 同 serve 内的专用权限 agent；启动时校验存在 */
+  agent: string;
+  timeoutSeconds: number;
+  progressIntervalSeconds: number;
+  progressWindowMinutes: number;
+  longTaskNoticeMinutes: number;
+};
+
 export type GatewayConfig = {
   enabled: boolean;
   defaultDir: string;
@@ -26,6 +37,7 @@ export type GatewayConfig = {
   handler: string;
   /** 锁文件目录（<data>）；具体文件名按平台生成 */
   lockDir: string;
+  opencode: GatewayOpenCodeConfig;
   platforms: {
     wecom: WecomPlatformConfig;
   };
@@ -43,6 +55,11 @@ const DEFAULTS = {
   dmPolicy: "open" as DmPolicy,
   groupPolicy: "mention" as GroupPolicy,
   rateLimitPerMinute: 30,
+  opencodeAgent: "gateway",
+  opencodeTimeoutSeconds: 1800,
+  progressIntervalSeconds: 15,
+  progressWindowMinutes: 5,
+  longTaskNoticeMinutes: 10,
 };
 
 function str(v: unknown, fallback = ""): string {
@@ -94,8 +111,10 @@ export function parseGatewayConfig(raw: unknown, ctx: GatewayConfigContext): Gat
 
   const platformsRaw = isPlainObject(root.platforms) ? root.platforms : {};
   const wecomRaw = isPlainObject(platformsRaw.wecom) ? platformsRaw.wecom : {};
+  const opencodeRaw = isPlainObject(root.opencode) ? root.opencode : {};
 
   const limit = Math.max(2, Math.floor(num(wecomRaw.rateLimitPerMinute, DEFAULTS.rateLimitPerMinute)));
+  const positiveInt = (v: unknown, fallback: number): number => Math.max(1, Math.floor(num(v, fallback)));
 
   return {
     enabled: root.enabled !== false,
@@ -103,6 +122,14 @@ export function parseGatewayConfig(raw: unknown, ctx: GatewayConfigContext): Gat
     defaultDirExplicit: dirRaw.length > 0,
     handler: str(root.handler, DEFAULTS.handler).trim() || DEFAULTS.handler,
     lockDir: ctx.data,
+    opencode: {
+      model: str(opencodeRaw.model).trim(),
+      agent: str(opencodeRaw.agent, DEFAULTS.opencodeAgent).trim() || DEFAULTS.opencodeAgent,
+      timeoutSeconds: positiveInt(opencodeRaw.timeoutSeconds, DEFAULTS.opencodeTimeoutSeconds),
+      progressIntervalSeconds: positiveInt(opencodeRaw.progressIntervalSeconds, DEFAULTS.progressIntervalSeconds),
+      progressWindowMinutes: positiveInt(opencodeRaw.progressWindowMinutes, DEFAULTS.progressWindowMinutes),
+      longTaskNoticeMinutes: positiveInt(opencodeRaw.longTaskNoticeMinutes, DEFAULTS.longTaskNoticeMinutes),
+    },
     platforms: {
       wecom: {
         enabled: wecomRaw.enabled !== false,

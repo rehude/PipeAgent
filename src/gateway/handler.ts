@@ -2,11 +2,14 @@ import type { Logger } from "../log.ts";
 import type { InboundMessage } from "./types.ts";
 
 export type HandlerContext = {
-  /** 会话当前目录——本轮只回显，下一轮直接当 opencode session 的 directory */
+  /** 会话当前目录——直接当 opencode session 的 directory */
   dir: string;
   sessionId: string;
   log: Logger;
+  /** 本轮专属信号：全局退出 + 当前会话 /stop */
   signal: AbortSignal;
+  /** 进度摘要（仅 opencode handler 用；由 gateway 限频投递） */
+  progress?: (text: string) => void;
 };
 
 export type HandlerResult = {
@@ -17,6 +20,8 @@ export type HandlerResult = {
 export type MessageHandler = {
   name: string;
   handle(msg: InboundMessage, ctx: HandlerContext): Promise<HandlerResult>;
+  /** /new 时清掉该 chatKey 的引擎会话绑定；内置 handler 不需要实现 */
+  reset?(chatKey: string): void;
 };
 
 const echo: MessageHandler = {

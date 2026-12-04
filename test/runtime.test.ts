@@ -164,6 +164,161 @@ test("waitForResult：超时会中断并返回 timeout", async () => {
   await sleep(10);
 });
 
+test("createSession：directory / agent 透传；不传时回 workspace 且不带 agent", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-rt3-"));
+  const cfg = fakeCfg(root);
+  fs.mkdirSync(cfg.logDir, { recursive: true });
+  const bodies: Array<Record<string, any>> = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === "/api/session" && req.method === "POST") {
+      let raw = "";
+      req.on("data", (c) => { raw += c; });
+      req.on("end", () => {
+        bodies.push(JSON.parse(raw) as Record<string, any>);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: { id: `ses_${bodies.length}` } }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  const rt = new OpenCodeRuntime(cfg, new Logger(cfg.logDir, { quiet: true }));
+  (rt as unknown as { base: string; auth: string }).base = `http://127.0.0.1:${port}`;
+  (rt as unknown as { base: string; auth: string }).auth =
+    "Basic " + Buffer.from("opencode:pw").toString("base64");
+
+  await rt.createSession({ title: "t1", model: "deepseek/deepseek-flash", directory: "D:\\manager", agent: "gateway" });
+  await rt.createSession({ title: "t2", model: "deepseek/deepseek-flash" });
+
+  assert.equal(bodies[0]?.location.directory, "D:\\manager");
+  assert.equal(bodies[0]?.agent, "gateway");
+  assert.equal(bodies[1]?.location.directory, cfg.workspace);
+  assert.equal("agent" in (bodies[1] ?? {}), false);
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+test("waitForResult since：只取本轮新消息，不把上一轮当结果", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-rt4-"));
+  const cfg = fakeCfg(root);
+  fs.mkdirSync(cfg.logDir, { recursive: true });
+  const since = Date.now();
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? "";
+    const send = (body: unknown): void => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (url === "/api/session/active") return send({ data: {} });
+    if (url.endsWith("/inbox")) return send({ data: [] });
+    if (url.endsWith("/message")) {
+      return send({
+        data: [
+          { type: "assistant", finish: "stop", time: { created: 1 }, content: [{ type: "text", text: "OLD" }] },
+          { type: "assistant", finish: "stop", time: { created: since + 100 }, content: [{ type: "text", text: "NEW" }] },
+        ],
+      });
+    }
+    if (url === "/api/session/ses_new") {
+      return send({
+        data: {
+          outcome: "succeeded", cost: 0.01,
+          tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+          model: { providerID: "deepseek", id: "deepseek-flash" },
+        },
+      });
+    }
+    send({});
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  const rt = new OpenCodeRuntime(cfg, new Logger(cfg.logDir, { quiet: true }));
+  (rt as unknown as { base: string; auth: string }).base = `http://127.0.0.1:${port}`;
+  (rt as unknown as { base: string; auth: string }).auth =
+    "Basic " + Buffer.from("opencode:pw").toString("base64");
+
+  const result = await rt.waitForResult("ses_new", 3000, { since, pollMs: 30 });
+  assert.equal(result.status, "ok");
+  assert.equal(result.text, "NEW");
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+test("waitForResult since：没有任何新消息时返回 timeout，不返回旧文本", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-rt5-"));
+  const cfg = fakeCfg(root);
+  fs.mkdirSync(cfg.logDir, { recursive: true });
+  let interrupted = false;
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? "";
+    const send = (body: unknown): void => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (url === "/api/session/active") return send({ data: {} });
+    if (url.endsWith("/inbox")) return send({ data: [] });
+    if (url.endsWith("/interrupt")) { interrupted = true; return send({}); }
+    if (url.endsWith("/message")) {
+      return send({ data: [{ type: "assistant", finish: "stop", time: { created: 1 }, content: [{ type: "text", text: "OLD" }] }] });
+    }
+    if (url === "/api/session/ses_old") {
+      return send({
+        data: { outcome: "succeeded", cost: 0, tokens: {}, model: { providerID: "deepseek", id: "deepseek-flash" } },
+      });
+    }
+    send({});
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  const rt = new OpenCodeRuntime(cfg, new Logger(cfg.logDir, { quiet: true }));
+  (rt as unknown as { base: string; auth: string }).base = `http://127.0.0.1:${port}`;
+  (rt as unknown as { base: string; auth: string }).auth =
+    "Basic " + Buffer.from("opencode:pw").toString("base64");
+
+  const result = await rt.waitForResult("ses_old", 3000, { since: Date.now(), pollMs: 30 });
+  assert.equal(result.status, "timeout");
+  assert.equal(result.text, "");
+  assert.equal(interrupted, true);
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+test("hasAgent / sessionExists：读 /api/agent 与 /api/session/{id}，404 视为不存在", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-rt6-"));
+  const cfg = fakeCfg(root);
+  fs.mkdirSync(cfg.logDir, { recursive: true });
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? "";
+    const send = (status: number, body: unknown): void => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (url === "/api/agent") return send(200, { data: [{ id: "build" }, { id: "gateway" }] });
+    if (url === "/api/session/ses_1") return send(200, { data: { id: "ses_1" } });
+    send(404, { error: "not found" });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  const rt = new OpenCodeRuntime(cfg, new Logger(cfg.logDir, { quiet: true }));
+  (rt as unknown as { base: string; auth: string }).base = `http://127.0.0.1:${port}`;
+  (rt as unknown as { base: string; auth: string }).auth =
+    "Basic " + Buffer.from("opencode:pw").toString("base64");
+
+  assert.equal(await rt.hasAgent("gateway"), true);
+  assert.equal(await rt.hasAgent("nope"), false);
+  assert.equal(await rt.sessionExists("ses_1"), true);
+  assert.equal(await rt.sessionExists("ses_nope"), false);
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
 test("interruptBySavedServer：按 server.json 直接中断会话，不启动服务", async () => {
   let hit = "";
   const server = http.createServer((req, res) => {

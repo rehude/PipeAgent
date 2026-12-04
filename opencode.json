@@ -1,4 +1,13 @@
 {
+  "agents": {
+    "gateway": {
+      "description": "pipeagent gateway 对话会话（放开文件与命令权限）",
+      "mode": "primary",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "allow" }
+      ]
+    }
+  },
   "permissions": [
     { "action": "*", "resource": "*", "effect": "allow" },
 

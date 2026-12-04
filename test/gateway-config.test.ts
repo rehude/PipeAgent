@@ -92,6 +92,39 @@ test("平台选择：显式优先，关闭时拒绝", () => {
   });
 });
 
+test("opencode 段：默认值、覆盖与非法数值收敛", () => {
+  const c = ctx();
+  const base = parseGatewayConfig(undefined, c);
+  assert.equal(base.opencode.model, "");
+  assert.equal(base.opencode.agent, "gateway");
+  assert.equal(base.opencode.timeoutSeconds, 1800);
+  assert.equal(base.opencode.progressIntervalSeconds, 15);
+  assert.equal(base.opencode.progressWindowMinutes, 5);
+  assert.equal(base.opencode.longTaskNoticeMinutes, 10);
+
+  const custom = parseGatewayConfig({
+    opencode: {
+      model: "foo/bar",
+      agent: "gw2",
+      timeoutSeconds: 60,
+      progressIntervalSeconds: 5,
+      progressWindowMinutes: 3,
+      longTaskNoticeMinutes: 7,
+    },
+  }, c);
+  assert.equal(custom.opencode.model, "foo/bar");
+  assert.equal(custom.opencode.agent, "gw2");
+  assert.equal(custom.opencode.timeoutSeconds, 60);
+  assert.equal(custom.opencode.progressIntervalSeconds, 5);
+  assert.equal(custom.opencode.progressWindowMinutes, 3);
+  assert.equal(custom.opencode.longTaskNoticeMinutes, 7);
+
+  const bad = parseGatewayConfig({ opencode: { timeoutSeconds: 0, progressIntervalSeconds: -1 } }, c);
+  assert.equal(bad.opencode.timeoutSeconds, 1);
+  assert.equal(bad.opencode.progressIntervalSeconds, 1);
+  assert.equal(bad.opencode.agent, "gateway");
+});
+
 test("脱敏：短值全打码，长值只留尾 4 位", () => {
   assert.equal(maskSecret(""), "（未配置）");
   assert.equal(maskSecret("short"), "***");
