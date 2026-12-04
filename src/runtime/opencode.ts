@@ -35,6 +35,21 @@ export type SessionInfo = {
   model: string;
 };
 
+/** 跨会话列表用的精简会话信息 */
+export type OpenSession = {
+  id: string;
+  title: string;
+  dir: string;
+  outcome: string;
+  updated: number;
+};
+
+/** serve 事件流的一帧（只关心 type 与 data.sessionID 等少数字段） */
+export type ServerEvent = {
+  type?: string;
+  data?: Record<string, unknown>;
+};
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function basic(password: string): string {
@@ -186,6 +201,17 @@ export class OpenCodeRuntime {
   private useSaved(saved: Saved): void {
     this.base = `http://127.0.0.1:${saved.port}`;
     this.auth = basic(saved.password);
+  }
+
+  /**
+   * 只连「已经保存的」serve，不启动、不重启、不改它的配置。
+   * 给 MCP / 只读查询用：serve 没跑就返回 false，由调用方给出可读提示。
+   */
+  attachSaved(): boolean {
+    const saved = this.readSaved();
+    if (!saved) return false;
+    this.useSaved(saved);
+    return true;
   }
 
   private async tryReuse(): Promise<boolean> {
@@ -363,7 +389,31 @@ export class OpenCodeRuntime {
   }
 
   async prompt(sessionId: string, text: string): Promise<void> {
-    await this.call("POST", `/api/session/${sessionId}/prompt`, { text }, 90_000);
+    await this.promptWithId(sessionId, text);
+  }
+
+  /** 写入 prompt，返回这条消息的 id（用于对事件流里的 inbox.delivered） */
+  async promptWithId(
+    sessionId: string,
+    text: string,
+    opts?: { delivery?: "queue" | "steer"; id?: string },
+  ): Promise<string> {
+    const body: Record<string, unknown> = { text };
+    if (opts?.delivery) body.delivery = opts.delivery;
+    if (opts?.id) body.id = opts.id;
+    const res = await this.call<{ data?: { id?: string } }>("POST", `/api/session/${sessionId}/prompt`, body, 90_000);
+    return res.data?.id ?? "";
+  }
+
+  /** 系统通知：模型会当成用户输入读到，但界面上标成 synthetic。默认排队，不打断正在跑的轮次 */
+  async notify(
+    sessionId: string,
+    text: string,
+    opts?: { description?: string; delivery?: "queue" | "steer" },
+  ): Promise<void> {
+    const body: Record<string, unknown> = { text, delivery: opts?.delivery ?? "queue" };
+    if (opts?.description) body.description = opts.description;
+    await this.call("POST", `/api/session/${sessionId}/synthetic`, body, 30_000);
   }
 
   private normalizeTokens(raw: unknown): TokenUsage {
@@ -406,6 +456,48 @@ export class OpenCodeRuntime {
     return res.data ?? [];
   }
 
+  /** 跨会话：最近的会话列表（按更新时间倒序） */
+  async listSessions(limit = 20): Promise<OpenSession[]> {
+    const n = Math.min(100, Math.max(1, Math.trunc(limit) || 20));
+    const res = await this.call<{
+      data?: Array<{
+        id?: string;
+        title?: string;
+        outcome?: string;
+        location?: { directory?: string };
+        time?: { updated?: number };
+      }>;
+    }>("GET", `/api/session?limit=${n}&order=desc`, undefined, 20_000);
+    const out: OpenSession[] = [];
+    for (const s of res.data ?? []) {
+      if (!s.id) continue;
+      out.push({
+        id: s.id,
+        title: s.title || "(无标题)",
+        dir: s.location?.directory ?? "",
+        outcome: s.outcome ?? "",
+        updated: s.time?.updated ?? 0,
+      });
+    }
+    return out;
+  }
+
+  /** 跨会话：最近 n 条 assistant 文本（按时间升序，只取 text part） */
+  async lastAssistant(sessionId: string, count = 1): Promise<string[]> {
+    const messages = await this.messages(sessionId);
+    const texts: string[] = [];
+    for (const m of messages) {
+      if (m.type !== "assistant") continue;
+      const text = (m.content ?? [])
+        .filter((c) => c.type === "text" && typeof c.text === "string")
+        .map((c) => c.text as string)
+        .join("\n")
+        .trim();
+      if (text) texts.push(text);
+    }
+    return texts.slice(-Math.max(1, Math.trunc(count) || 1));
+  }
+
   async activeSessions(): Promise<Set<string>> {
     const res = await this.call<{ data?: unknown }>("GET", "/api/session/active", undefined, 20_000);
     const out = new Set<string>();
@@ -426,6 +518,61 @@ export class OpenCodeRuntime {
   async inbox(sessionId: string): Promise<unknown[]> {
     const res = await this.call<{ data?: unknown[] }>("GET", `/api/session/${sessionId}/inbox`, undefined, 20_000);
     return Array.isArray(res.data) ? res.data : [];
+  }
+
+  /**
+   * 订阅 serve 的事件流（SSE），断线自动重连，直到 signal 中止。
+   * 只用来观察会话执行状态；解析失败的帧直接丢弃，不影响主流程。
+   */
+  async subscribeEvents(
+    types: string[],
+    onEvent: (e: ServerEvent) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const query = types.map((t) => `types=${encodeURIComponent(t)}`).join("&");
+    while (!signal.aborted) {
+      try {
+        if (!this.base && !this.attachSaved()) {
+          throw new Error(`opencode serve 未运行：找不到 ${this.serverFile}`);
+        }
+        const res = await fetch(`${this.base}/api/event?${query}`, {
+          headers: { Authorization: this.auth, Accept: "text/event-stream" },
+          signal,
+        });
+        if (!res.ok || !res.body) throw new Error(`GET /api/event → ${res.status}`);
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        while (!signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf = (buf + dec.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+          let cut = buf.indexOf("\n\n");
+          while (cut >= 0) {
+            const frame = buf.slice(0, cut);
+            buf = buf.slice(cut + 2);
+            for (const line of frame.split("\n")) {
+              if (!line.startsWith("data:")) continue;
+              const raw = line.slice(5).trim();
+              if (!raw || !raw.includes('"session.')) continue;
+              try { onEvent(JSON.parse(raw) as ServerEvent); } catch { /* 半帧忽略 */ }
+            }
+            cut = buf.indexOf("\n\n");
+          }
+          // 防御：异常大的半帧不要无限增长
+          if (buf.length > 1_000_000) buf = "";
+        }
+      } catch (e) {
+        if (signal.aborted) return;
+        this.log.warn(`事件流断开，3 秒后重连：${e instanceof Error ? e.message : String(e)}`);
+        this.base = ""; // 下次重连重新读 opencode-server.json，兼容 serve 重启换端口
+        try {
+          await sleep(3000);
+        } catch {
+          return;
+        }
+      }
+    }
   }
 
   async interrupt(sessionId: string): Promise<void> {

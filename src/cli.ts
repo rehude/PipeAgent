@@ -150,6 +150,7 @@ function help(): void {
   ensure-consumer           不在跑就拉起消费者（给 cronn 每分钟守护用，幂等）
   serve                     HTTP API 服务（api.enabled=true 才启动；127.0.0.1:8787）
   ensure-serve              API 服务不在跑就拉起（给 cronn 每分钟守护用，幂等）
+  mcp                       MCP stdio 服务：给 opencode agent 提供 会话列表 / 看回答 / 写 prompt
   gateway [平台]            IM 网关：前台常驻收消息（默认 wecom；Ctrl+C 退出）
       --dir <目录>          临时覆盖会话默认目录（不写盘）
       --dry-run             只校验凭证与配置，不连接
@@ -442,6 +443,11 @@ async function main(): Promise<number> {
       child.unref();
       console.log(`已拉起 serve pid=${child.pid ?? "?"}`);
       return 0;
+    }
+
+    case "mcp": {
+      const { runMcpServer } = await import("./mcp/server.ts");
+      return await runMcpServer(cfg, log);
     }
 
     case "gateway": {
