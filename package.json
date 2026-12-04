@@ -17,6 +17,7 @@
     "once": "node bin/pipeagent.mjs consume --once"
   },
   "dependencies": {
+    "@wecom/aibot-node-sdk": "^1.0.7",
     "yaml": "^2.9.1"
   },
   "devDependencies": {

@@ -52,7 +52,7 @@ pipeagent show <任务 id>
 
 ---
 
-## 命令（16 条）
+## 命令（17 条）
 
 | 命令 | 作用 |
 |---|---|
@@ -64,6 +64,7 @@ pipeagent show <任务 id>
 | `ensure-consumer` | 消费者不在跑就拉起（幂等；给 cronn 每分钟守护用） |
 | `serve` | HTTP API（`api.enabled=true` 才启动；默认 `127.0.0.1:8787`） |
 | `ensure-serve` | API 服务不在跑就拉起（幂等；给 cronn 每分钟守护用） |
+| `gateway [平台]` | IM 网关：前台常驻收消息（默认 `wecom`，`fake` 用于本地验证）；`--dir`、`--dry-run` |
 | `list` | 看任务；`--status`、`--type`、`--queue`、`--json` |
 | `show <id>` | 详情 + 事件流 + 下游任务 |
 | `retry <id>` | 手动重跑（同键有未结束任务时会拒绝） |
@@ -72,6 +73,21 @@ pipeagent show <任务 id>
 | `types` | 已注册类型 |
 | `doctor` | 体检：必选项 + 消费者存活 + 通知密钥/事件 + cronn 里的定时是否存在/启用；`--strict`、`--json` |
 | `config` | 打印解析后的配置（含本机覆盖、cronn 对接、required） |
+
+### IM 网关（gateway）
+
+```bash
+set WECOM_BOT_ID=xxx
+set WECOM_SECRET=xxx
+node bin/pipeagent.mjs gateway            # 前台常驻；Ctrl+C 退出
+node bin/pipeagent.mjs gateway --dry-run  # 只校验凭证与配置
+node bin/pipeagent.mjs gateway fake       # 不连企微，终端里手动对话
+```
+
+- 配置只有 `gateway.defaultDir` 与 `platforms.wecom.botId/secret` 三项有意义，其余默认；见 `config.example.yaml`。
+- 一个 bot 多会话：单聊 / 群聊各自一条会话，目录挂在会话上。会话内 `/dir`、`/new <绝对路径>`、`/help`。
+- 与任务链路完全独立：不产任务、不读库、不碰 opencode。同一个 botId 只允许一个实例（锁在 `<data>/gateway-<平台>.lock`）。
+- 退出码：`0` 正常、`2` 配置/凭证、`3` 被踢或连接不可恢复、`4` 已有实例在跑。
 
 ### HTTP API
 
@@ -251,6 +267,16 @@ src/
   fx.ts               美元→人民币汇率（缓存 + 兜底）
   adapters/tapd.ts    TAPD 只读取数 + 内容指纹
   runtime/opencode.ts opencode 运行时（serve 复用 + 稳定收尾）
+  gateway/            IM 网关（与任务链路无关）
+    index.ts          起平台 → 分发消息 → 会话/处理器 → 优雅退出（按 botId 单实例）
+    platform.ts       Platform 契约 + 注册表
+    session.ts        会话表（chatId → 目录）与 /dir /new /help
+    handler.ts        消息处理契约 + 内置 echo / help / dir / boom
+    config.ts         gateway 段解析、默认值、凭证与脱敏
+    lock.ts           按 botId 的单实例锁
+    text.ts           字节截断 / 预览 / 时间格式
+    platforms/wecom/  conn（官方 SDK 适配）/ reply（流式与窗口回退）/ quota（24+6 限流）
+    platforms/fake/   测试用假平台（也是 `gateway fake` 的实现）
   prompt.ts           模板与幂等键渲染
   workspace.ts        目录快照
   doctor.ts           体检（必选项 / 消费者 / cronn / 通知密钥）
@@ -272,4 +298,4 @@ npm run typecheck
 npm test
 ```
 
-覆盖：认领互斥与串行排除、幂等（含终态占键）、租约回收、重试间隔、取消、产物按目录校验、task_runs 成本、通知状态机与去重、提交白名单/幂等/复核、端到端（program 执行器 + followUps）。
+覆盖：认领互斥与串行排除、幂等（含终态占键）、租约回收、重试间隔、取消、产物按目录校验、task_runs 成本、通知状态机与去重、提交白名单/幂等/复核、端到端（program 执行器 + followUps）；gateway 的会话目录隔离、命令拦截、假平台端到端、字节截断、按会话限流、流窗口回退、单实例锁。

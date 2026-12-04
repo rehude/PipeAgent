@@ -150,6 +150,9 @@ function help(): void {
   ensure-consumer           不在跑就拉起消费者（给 cronn 每分钟守护用，幂等）
   serve                     HTTP API 服务（api.enabled=true 才启动；127.0.0.1:8787）
   ensure-serve              API 服务不在跑就拉起（给 cronn 每分钟守护用，幂等）
+  gateway [平台]            IM 网关：前台常驻收消息（默认 wecom；Ctrl+C 退出）
+      --dir <目录>          临时覆盖会话默认目录（不写盘）
+      --dry-run             只校验凭证与配置，不连接
   list                      看任务（--status --type --limit --queue --json）
   show <id>                 任务详情 + 事件流 + 下游任务
   retry <id>                手动重跑
@@ -229,7 +232,7 @@ async function main(): Promise<number> {
     return 2;
   }
 
-  const needsConsole = cmd === "consume" || cmd === "run" || cmd === "run-one";
+  const needsConsole = cmd === "consume" || cmd === "run" || cmd === "run-one" || cmd === "gateway";
   const log = new Logger(cfg.logDir, { quiet: !needsConsole, keepDays: cfg.log.keepDays });
 
   switch (cmd) {
@@ -439,6 +442,15 @@ async function main(): Promise<number> {
       child.unref();
       console.log(`已拉起 serve pid=${child.pid ?? "?"}`);
       return 0;
+    }
+
+    case "gateway": {
+      const { runGateway } = await import("./gateway/index.ts");
+      return await runGateway(cfg, {
+        platform: raw.pos[1],
+        dir: opt(raw, "dir"),
+        dryRun: has(raw, "dry-run"),
+      }, log);
     }
 
     case "list": {

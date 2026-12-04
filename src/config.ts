@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
+import { parseGatewayConfig, type GatewayConfig } from "./gateway/config.ts";
 
 export type ExecutorKind = "program" | "agent";
 
@@ -143,6 +144,8 @@ export type ResolvedConfig = {
   api: ApiConfig;
   notify: NotifyConfig;
   code: CodeConfig;
+  /** IM 网关（gateway 子命令）：只做双向会话，不参与任务调度 */
+  gateway: GatewayConfig;
   /** 必须存在的项：`consume` 或 `produce <type>` */
   required: string[];
   log: { dir: string; keepDays: number };
@@ -551,6 +554,7 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     api,
     notify,
     code,
+    gateway: parseGatewayConfig(raw.gateway, { rootDir, workspace, data }),
     required,
     log: { dir: logDir, keepDays: Math.max(1, num(logRaw.keepDays, 14)) },
     dbPath: path.join(data, "pipeagent.db"),
