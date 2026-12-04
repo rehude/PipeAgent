@@ -86,6 +86,7 @@ node bin/pipeagent.mjs gateway fake       # 不连企微，终端里手动对话
 
 - 配置只有 `gateway.defaultDir` 与 `platforms.wecom.botId/secret` 三项有意义，其余默认；见 `config.example.yaml`。
 - 一个 bot 多会话：单聊 / 群聊各自一条会话，目录挂在会话上。会话内 `/dir`、`/new <绝对路径>`、`/help`。
+- 群聊消息的文本会带「@机器人名」前缀（如 `@小米粒 你好`），当前原样交给 handler。
 - 与任务链路完全独立：不产任务、不读库、不碰 opencode。同一个 botId 只允许一个实例（锁在 `<data>/gateway-<平台>.lock`）。
 - 退出码：`0` 正常、`2` 配置/凭证、`3` 被踢或连接不可恢复、`4` 已有实例在跑。
 
