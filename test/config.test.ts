@@ -94,6 +94,36 @@ notify:
   assert.equal(cfg.notify.events.done?.enabled, true, "默认事件仍在");
 });
 
+test("rootCause：默认开启压缩，可按 rootCause.summarize 覆盖", () => {
+  const root = tmpRoot();
+  const ws = path.join(root, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const fill = (s: string): string => s.replace("WS", ws.replace(/\\/g, "/")).replace("DATA", path.join(root, "data").replace(/\\/g, "/"));
+
+  const plain = path.join(root, "config.yaml");
+  fs.writeFileSync(plain, fill(BASE), "utf8");
+  const def = loadConfig(plain);
+  assert.equal(def.rootCause.enabled, true, "默认开（本地解析为主，超长才压缩）");
+  assert.equal(def.rootCause.model, "qwen-flash");
+  assert.equal(def.rootCause.keyEnv, "DASHSCOPE_API_KEY");
+  assert.equal(def.rootCause.maxChars, 120);
+  assert.match(def.rootCause.keyFile, /llm\.json$/, "key 文件路径已展开");
+
+  const tuned = path.join(root, "config2.yaml");
+  fs.writeFileSync(tuned, fill(BASE + `
+rootCause:
+  summarize:
+    enabled: false
+    model: my-flash
+    maxChars: 60
+`), "utf8");
+  const cfg = loadConfig(tuned);
+  assert.equal(cfg.rootCause.enabled, false);
+  assert.equal(cfg.rootCause.model, "my-flash");
+  assert.equal(cfg.rootCause.maxChars, 60);
+  assert.equal(cfg.rootCause.timeoutMs, 15_000, "未写的字段沿用默认");
+});
+
 test("required 只接受 consume / produce <type>", () => {
   const root = tmpRoot();
   const ws = path.join(root, "ws");

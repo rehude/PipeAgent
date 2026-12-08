@@ -181,6 +181,20 @@ notify:
     sameBugPerDay: true
     windowHours: 48
 
+# 通知里「根因：」那句怎么生成
+#  1) 先解析会话回复里的「根因：…」；2) 再读产物《原因分析文档.md》的「## 根因 / ## 结论」；
+#  3) 只有解析结果超过 maxChars 才调一次 chat/completions 压成一句（不开 agent 会话）。
+# 失败只记日志、保留原文，绝不影响通知送达。enabled=false 表示只做本地解析。
+rootCause:
+  summarize:
+    enabled: true
+    endpoint: https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions
+    model: qwen-flash          # 百炼免费额度内的轻量模型
+    keyEnv: DASHSCOPE_API_KEY  # key 从环境变量取，不写进配置
+    keyFile: "%LOCALAPPDATA%/tapd-bug-bot/llm.json"  # 有则优先于 keyEnv（换账号/额度用）
+    maxChars: 120              # 超过这个长度才压缩
+    timeoutMs: 15000
+
 # IM 网关：`pipeagent gateway` 前台常驻；`gateway start` 后台常驻
 # 默认就是 opencode 对话；echo / help / dir 保留用于回退与排查
 gateway:

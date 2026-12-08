@@ -10,9 +10,11 @@ import { Store, type TaskRow } from "../src/store.ts";
 function setup() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeagent-drain-"));
   const data = path.join(root, "data");
+  const workspace = path.join(root, "workspace");
   fs.mkdirSync(data, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
   const store = new Store(path.join(data, "pipeagent.db"));
-  return { root, data, store };
+  return { root, data, workspace, store };
 }
 
 function notifyOf(over: Record<string, unknown> = {}) {
@@ -33,7 +35,15 @@ function notifyOf(over: Record<string, unknown> = {}) {
 }
 
 function doneAnalyze(store: Store, bugId = "1150784"): TaskRow {
-  const p = store.produce({ type: "analyze", payload: { id: bugId }, dedupeKey: `analyze:${bugId}` });
+  const p = store.produce({
+    type: "analyze",
+    payload: {
+      id: bugId,
+      title: "老师反馈布置作业在选择教材 One Story A Day Book 8 布置时，没有教材可以布置",
+      url: `https://www.tapd.cn/tapd_fe/33124411/bug/detail/${bugId}`,
+    },
+    dedupeKey: `analyze:${bugId}`,
+  });
   const t = store.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 })!;
   assert.equal(t.id, p.task.id);
   const run = store.startRun(t, "w");
@@ -77,6 +87,11 @@ test("notify-drain：完成 → 一条 done，重复跑不重发", async () => {
   assert.match(r1.result, /发出 1 条/);
   assert.match(logs.join("\n"), /根因：缓存没清/);
   assert.match(logs.join("\n"), /原因分析文档\.md/);
+  assert.match(
+    logs.join("\n"),
+    /\[缺陷 1150784 · 老师反馈布置作业在选择教材 One Story A Da…\]\(https:\/\/www\.tapd\.cn\/tapd_fe\/33124411\/bug\/detail\/1150784\)/,
+    "缺陷号带 TAPD 跳转链接，文案带截断标题",
+  );
 
   const db = new (await import("node:sqlite")).DatabaseSync(path.join(data, "pipeagent.db"));
   const rows = db.prepare("SELECT status, count(*) n FROM notifications WHERE task_id=? GROUP BY status").all(task.id);
@@ -86,6 +101,83 @@ test("notify-drain：完成 → 一条 done，重复跑不重发", async () => {
   const r2 = await notifyDrain({ data, notify, log });
   assert.match(r2.result, /发出 0 条/);
   assert.match(r2.result, /失败 0 条/);
+});
+
+test("notify-drain：root_cause 为空时回读分析文档兜底", async () => {
+  const { data, workspace, store } = setup();
+  const bugId = "1150784";
+  const doc = "docs/客户bug/1150784_x/原因分析文档.md";
+  fs.mkdirSync(path.dirname(path.join(workspace, doc)), { recursive: true });
+  fs.writeFileSync(path.join(workspace, doc), [
+    "# 1150784 x",
+    "",
+    "## 结论",
+    "",
+    "根因：缓存没清，改完配置要重启。",
+    "",
+    "## 根因",
+    "",
+    "一句话：配置改了没重启，缓存还是老的。",
+    "",
+  ].join("\n"), "utf8");
+
+  const p = store.produce({
+    type: "analyze",
+    payload: { id: bugId, title: "缓存问题", url: `https://www.tapd.cn/tapd_fe/33124411/bug/detail/${bugId}` },
+    dedupeKey: `analyze:${bugId}:doc`,
+  });
+  const t = store.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 })!;
+  assert.equal(t.id, p.task.id);
+  const run = store.startRun(t, "w");
+  store.finishRun(run, { status: "done", costUsd: 0, fxRate: 0, costCny: 0 });
+  assert.equal(store.complete(t.id, "w", { result: "文档已写好。", artifacts: [doc], sessionId: "" }), true);
+  store.close();
+
+  const logs: string[] = [];
+  const r = await notifyDrain({ data, workspace, notify: notifyOf(), log: (m: string) => { logs.push(m); } });
+  assert.match(r.result, /发出 1 条/);
+  assert.match(logs.join("\n"), /根因：配置改了没重启，缓存还是老的。/);
+  assert.doesNotMatch(logs.join("\n"), /未输出/);
+});
+
+test("notify-drain：老任务文档根因过长时按 rootCause.maxChars 收口", async () => {
+  const { data, workspace, store } = setup();
+  const bugId = "1150785";
+  const doc = "docs/客户bug/1150785_y/原因分析文档.md";
+  fs.mkdirSync(path.dirname(path.join(workspace, doc)), { recursive: true });
+  fs.writeFileSync(path.join(workspace, doc), [
+    "# 1150785 y",
+    "",
+    "## 根因",
+    "",
+    `一句话：${"累".repeat(200)}`,
+    "",
+  ].join("\n"), "utf8");
+
+  const p = store.produce({
+    type: "analyze",
+    payload: { id: bugId },
+    dedupeKey: `analyze:${bugId}:long`,
+  });
+  const t = store.claim({ worker: "w", leaseSec: 60, retryGapMinutes: 0 })!;
+  assert.equal(t.id, p.task.id);
+  const run = store.startRun(t, "w");
+  store.finishRun(run, { status: "done", costUsd: 0, fxRate: 0, costCny: 0 });
+  assert.equal(store.complete(t.id, "w", { result: "", artifacts: [doc], sessionId: "" }), true);
+  store.close();
+
+  const logs: string[] = [];
+  const r = await notifyDrain({
+    data,
+    workspace,
+    notify: notifyOf(),
+    // enabled=false：不联网，只按 maxChars 截断（压缩路径由 rootcause 单测覆盖）
+    rootCause: { enabled: false, maxChars: 40, keyFile: "", keyEnv: "", endpoint: "", model: "", timeoutMs: 1000 },
+    log: (m: string) => { logs.push(m); },
+  });
+  assert.match(r.result, /发出 1 条/);
+  const line = logs.join("\n").split("\n").find((l) => l.startsWith("根因：")) ?? "";
+  assert.equal(line, `根因：${"累".repeat(40)}…`, "超长按 maxChars 截断，不把 200 字塞进消息");
 });
 
 test("notify-drain：首次失败推 failed_first，中间重试不推", async () => {

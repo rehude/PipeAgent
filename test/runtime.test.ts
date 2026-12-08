@@ -8,6 +8,7 @@ import { OpenCodeRuntime, interruptBySavedServer } from "../src/runtime/opencode
 import type { ResolvedConfig } from "../src/config.ts";
 import { defaultGatewayConfig } from "../src/gateway/config.ts";
 import { Logger } from "../src/log.ts";
+import { DEFAULT_ROOT_CAUSE } from "../src/rootcause.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -94,6 +95,7 @@ function fakeCfg(root: string): ResolvedConfig {
       policy: { sameBugPerDay: false, windowHours: 48, mergeCommitIntoDone: true, mergeWindowMinutes: 15 },
     },
     code: { mirrors: path.join(root, "mirrors"), repos: path.join(root, "repos.json") },
+    rootCause: { ...DEFAULT_ROOT_CAUSE },
     gateway: defaultGatewayConfig({ workspace: root, data: path.join(root, "data") }),
     required: [],
     log: { dir: path.join(root, "logs"), keepDays: 1 },

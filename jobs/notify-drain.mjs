@@ -1,6 +1,8 @@
 import path from "node:path";
+import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { eventEnabled, sendToChannel } from "./lib/notify/index.mjs";
+import { resolveRootCause, DEFAULT_ROOT_CAUSE } from "../src/rootcause.ts";
 
 /**
  * 通知分发（09 方案 N6/N8，A2 零引擎钩子）：
@@ -25,7 +27,7 @@ function eventFor(task) {
   return "";
 }
 
-export default async function notifyDrain({ data, notify, log }) {
+export default async function notifyDrain({ data, notify, log, workspace, rootCause: rootCauseOpts }) {
   const db = new DatabaseSync(path.join(data, "pipeagent.db"));
   const now = new Date();
   const at = stamp(now);
@@ -68,28 +70,59 @@ export default async function notifyDrain({ data, notify, log }) {
       doneRun,
       total,
       payload,
+      artifacts,
       bugId: String(payload.id ?? ""),
       doc,
     };
   };
 
-  const build = (event, c) => {
-    const bug = c.bugId ? `缺陷 ${c.bugId}` : "";
+  /** 缺陷号 + 摘要，带 TAPD 链接（企微 markdown 支持 [文案](url)） */
+  const bugLine = (c) => {
+    if (!c.bugId) return "";
+    const url = String(c.payload.url ?? "").trim();
+    const title = String(c.payload.title ?? "").replace(/[[\]]/g, "").replace(/\s+/g, " ").trim();
+    const short = title.length > 28 ? `${title.slice(0, 28)}…` : title;
+    const label = short ? `缺陷 ${c.bugId} · ${short}` : `缺陷 ${c.bugId}`;
+    return url ? `[${label}](${url})` : label;
+  };
+
+  /** 老任务可能把「根因：」前缀一起存进 root_cause，渲染前去掉，避免出现两个前缀 */
+  const stripPrefix = (s) => String(s ?? "").trim().replace(/^根因\s*[：:]\s*/, "");
+
+  /** 老任务没存 root_cause 时：回读产物文档解析，超过 maxChars 再压一句（与任务完成时同一条链路） */
+  const docRootCause = (c, opts) => {
+    if (!workspace) return Promise.resolve("");
+    return resolveRootCause({
+      resultText: "",
+      artifacts: c.artifacts,
+      workspace,
+      opts,
+      log: (msg) => { log(`[notify-drain] ${c.t.id} ${msg}`); },
+    });
+  };
+
+  const build = async (event, c) => {
+    const bug = bugLine(c);
     if (event === "done") {
+      const opts = { ...DEFAULT_ROOT_CAUSE, ...(rootCauseOpts ?? {}) };
+      const rootCause = stripPrefix(c.doneRun?.root_cause)
+        || await docRootCause(c, opts)
+        || "见文档";
       return {
-        title: `✅ ${c.t.type} 完成${bug ? ` · ${bug}` : ""}`,
+        title: `✅ ${c.t.type} 完成`,
         markdown: [
           bug,
-          `根因：${c.doneRun?.root_cause || "未输出（见文档）"}`,
+          `根因：${rootCause}`,
           `文档：${c.doc || "（无文档产物）"}`,
           `花费：${fmtUsd(c.total.usd)} / ${fmtCny(c.total.cny)}（累计 ${c.total.n} 次）`,
           `任务：${c.t.id}（open ${c.t.id} 可开会话）`,
         ].filter(Boolean).join("\n"),
       };
     }
+    const failedBug = c.bugId ? ` · 缺陷 ${c.bugId}` : "";
     const title = event === "failed_final"
-      ? `❌ ${c.t.type} 终态失败${bug ? ` · ${bug}` : ""}`
-      : `⚠️ ${c.t.type} 失败${bug ? ` · ${bug}` : ""}`;
+      ? `❌ ${c.t.type} 终态失败${failedBug}`
+      : `⚠️ ${c.t.type} 失败${failedBug}`;
     const head = event === "failed_final"
       ? `已失败 ${c.t.attempts}/${c.t.max_attempts} 次，不再自动重试`
       : `第 ${c.t.attempts}/${c.t.max_attempts} 次失败，将自动重试`;
@@ -108,7 +141,7 @@ export default async function notifyDrain({ data, notify, log }) {
   const deliver = async (row, event, c) => {
     const claimed = claimRow.run(row.id, staleBefore);
     if (Number(claimed.changes) === 0) return { skipped: true };
-    const { title, markdown } = build(event, c);
+    const { title, markdown } = await build(event, c);
     let r;
     try {
       r = await sendToChannel(row.channel, { notify, title, markdown, log });

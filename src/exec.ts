@@ -1,4 +1,5 @@
 import type { ResolvedConfig, SourceConfig, NotifyConfig, TypeConfig } from "./config.ts";
+import type { RootCauseConfig } from "./rootcause.ts";
 import type { Logger } from "./log.ts";
 import type { Store, TaskRow } from "./store.ts";
 import type { OpenCodeRuntime } from "./runtime/opencode.ts";
@@ -82,6 +83,8 @@ export type ProgramFn = (ctx: {
   sources: SourceConfig[];
   firstRun: { mode: "since" | "all" | "none"; sinceDays: number };
   notify: NotifyConfig;
+  /** 通知里「根因」怎么取（解析 + 必要时压缩） */
+  rootCause: RootCauseConfig;
   meta: { get: (key: string) => string; set: (key: string, value: string) => void };
   produce: (input: {
     type: string;

@@ -110,6 +110,46 @@ types:
   store.close();
 });
 
+test("runTaskOnce：done 时把根因落进 task_runs（回复优先，文档兜底，去前缀）", async () => {
+  const DOC_JOB = `
+import fs from "node:fs";
+import path from "node:path";
+export default async function w({ workspace }) {
+  const rel = "docs/客户bug/1150784_x/原因分析文档.md";
+  fs.mkdirSync(path.join(workspace, path.dirname(rel)), { recursive: true });
+  fs.writeFileSync(path.join(workspace, rel), "# t\\n\\n## 结论\\n\\n根因：缓存没清。\\n", "utf8");
+  return { result: "文档已写好，详见产物。", artifacts: [rel] };
+}
+`;
+  const env = setup(`
+engine: { concurrency: 1, pollSeconds: 1, retryGapMinutes: 30 }
+types:
+  say: { executor: program, entry: ./jobs/say.mjs, timeoutSeconds: 10 }
+  doc: { executor: program, entry: ./jobs/doc.mjs, timeoutSeconds: 10 }
+`, {
+    "say.mjs": `export default async function say() { return { result: "根因：缓存没清" }; }\n`,
+    "doc.mjs": DOC_JOB,
+  });
+
+  const cfg = loadConfig(env.configPath);
+  const log = new Logger(path.join(env.data, "logs"), { quiet: true });
+  const store = new Store(cfg.dbPath);
+  const rt = async () => { throw new Error("program 任务不应调用 runtime"); };
+
+  const said = store.produce({ type: "say", payload: {} });
+  const t1 = store.claimById(said.task.id, { worker: "w1", leaseSec: 60 });
+  assert.ok(t1);
+  assert.equal(await runTaskOnce({ cfg, store, log, runtime: rt }, t1), "done");
+  assert.equal(store.runsOf(t1.id)[0]?.root_cause, "缓存没清", "去掉「根因：」前缀后入库");
+
+  const doc = store.produce({ type: "doc", payload: {} });
+  const t2 = store.claimById(doc.task.id, { worker: "w2", leaseSec: 60 });
+  assert.ok(t2);
+  assert.equal(await runTaskOnce({ cfg, store, log, runtime: rt }, t2), "done");
+  assert.equal(store.runsOf(t2.id)[0]?.root_cause, "缓存没清。", "回复里没有就回读文档");
+  store.close();
+});
+
 test("CLI run：consumer 没在跑也能直跑；同日重复调用幂等命中不重跑", () => {
   const env = setup(`
 engine: { concurrency: 1, pollSeconds: 1, retryGapMinutes: 30 }

@@ -7,6 +7,7 @@ import { renderDedupe, safeJson } from "./prompt.ts";
 import { type OpenCodeRuntime, interruptBySavedServer } from "./runtime/opencode.ts";
 import { runProgram } from "./executors/program.ts";
 import { runAgent } from "./executors/agent.ts";
+import { resolveRootCause } from "./rootcause.ts";
 
 /** 一次执行的结局（由落库结果推导，供 CLI / worker 判断退出码） */
 export type RunOutcome = "done" | "failed" | "rate_limited" | "lost" | "skipped";
@@ -57,11 +58,6 @@ export async function runTaskOnce(deps: RunDeps, task: TaskRow): Promise<RunOutc
 
   const runId = store.startRun(task, task.worker);
   let metrics: ExecMetrics | null = null;
-
-  const rootCauseOf = (text: string): string => {
-    const m = /^根因[:：]\s*(.+)$/m.exec(text ?? "");
-    return m ? (m[1] ?? "").trim().slice(0, 500) : "";
-  };
 
   /** 收尾这次执行：有花费才取汇率，取不到不影响主流程 */
   const recordRun = async (
@@ -152,7 +148,15 @@ export async function runTaskOnce(deps: RunDeps, task: TaskRow): Promise<RunOutc
       return "lost";
     }
     produceFollowUps(outcome);
-    await recordRun("done", { rootCause: rootCauseOf(outcome.result) });
+    // 根因：先解析回复/文档（0 成本），过长才调一次廉价模型压缩；失败不阻塞完成
+    const rootCause = await resolveRootCause({
+      resultText: outcome.result,
+      artifacts: outcome.artifacts,
+      workspace: cfg.workspace,
+      opts: cfg.rootCause,
+      log: (msg) => { log.info(`${task.id} ${msg}`); },
+    });
+    await recordRun("done", { rootCause });
     log.info(`完成 ${task.id}（${task.type}，${outcome.artifacts.length} 个产物，$${outcome.cost.toFixed(6)}）`);
     return "done";
   } catch (e) {

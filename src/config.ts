@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { parseGatewayConfig, type GatewayConfig } from "./gateway/config.ts";
+import { DEFAULT_ROOT_CAUSE, type RootCauseConfig } from "./rootcause.ts";
 
 export type ExecutorKind = "program" | "agent";
 
@@ -259,6 +260,8 @@ export type ResolvedConfig = {
   cronn: CronnConfig;
   api: ApiConfig;
   notify: NotifyConfig;
+  /** 通知里「根因」这一句怎么来：本地解析为主，必要时调一次廉价模型压缩 */
+  rootCause: RootCauseConfig;
   code: CodeConfig;
   /** IM 网关（gateway 子命令）：只做双向会话，不参与任务调度 */
   gateway: GatewayConfig;
@@ -511,6 +514,24 @@ function parseNotify(raw: unknown): NotifyConfig {
   };
 }
 
+/**
+ * 根因压缩配置：`rootCause.summarize.*`，也兼容直接写在 `rootCause.*` 下。
+ * 默认开（enabled=true），但只有「解析出来超过 maxChars」才会真的发请求。
+ */
+function parseRootCause(raw: unknown): RootCauseConfig {
+  const r = isPlainObject(raw) ? raw : {};
+  const s = isPlainObject(r.summarize) ? r.summarize : r;
+  return {
+    enabled: s.enabled !== false,
+    endpoint: str(s.endpoint, DEFAULT_ROOT_CAUSE.endpoint),
+    model: str(s.model, DEFAULT_ROOT_CAUSE.model),
+    keyEnv: str(s.keyEnv, DEFAULT_ROOT_CAUSE.keyEnv),
+    keyFile: str(s.keyFile, "%LOCALAPPDATA%/tapd-bug-bot/llm.json"),
+    maxChars: Math.max(20, Math.floor(num(s.maxChars, DEFAULT_ROOT_CAUSE.maxChars))),
+    timeoutMs: Math.max(1000, Math.floor(num(s.timeoutMs, DEFAULT_ROOT_CAUSE.timeoutMs))),
+  };
+}
+
 function parseFirstRun(v: unknown): { mode: "since" | "all" | "none"; sinceDays: number } {  const raw = (v ?? {}) as Record<string, unknown>;
   const mode = str(raw.mode, "since");
   if (mode !== "since" && mode !== "all" && mode !== "none") {
@@ -640,6 +661,8 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
 
   const notify = parseNotify(raw.notify);
   notify.wecom.keyFile = expandPath(notify.wecom.keyFile);
+  const rootCause = parseRootCause(raw.rootCause);
+  if (rootCause.keyFile) rootCause.keyFile = expandPath(rootCause.keyFile);
 
   const apiRaw = (raw.api ?? {}) as Record<string, unknown>;
   const api: ApiConfig = {
@@ -680,6 +703,7 @@ export function loadConfig(explicitPath?: string, explicitLocal?: string): Resol
     cronn,
     api,
     notify,
+    rootCause,
     code,
     gateway: parseGatewayConfig(raw.gateway, { rootDir, workspace, data }),
     required,
