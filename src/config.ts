@@ -232,6 +232,8 @@ export type NotifyConfig = {
   console: { enabled: boolean };
   /** 完成通知里「文档：」那一行的可点击方式 */
   docLink: { mode: DocLinkMode };
+  /** 完成通知是否追加「文档 PDF」附件（手机端可预览；依赖本机 Edge/Chrome） */
+  docFile: { enabled: boolean; browserPath: string; timeoutMs: number };
   policy: {
     sameBugPerDay: boolean;
     windowHours: number;
@@ -504,6 +506,7 @@ function parseNotify(raw: unknown): NotifyConfig {
   const docLinkRaw = isPlainObject(r.docLink) ? r.docLink : {};
   const docLinkMode = str(docLinkRaw.mode, "api");
   const docLinkModes: DocLinkMode[] = ["api", "vscode", "both", "off"];
+  const docFileRaw = isPlainObject(r.docFile) ? r.docFile : {};
   return {
     enabled: r.enabled !== false,
     events,
@@ -514,6 +517,11 @@ function parseNotify(raw: unknown): NotifyConfig {
     },
     console: { enabled: consoleRaw.enabled === true },
     docLink: { mode: (docLinkModes.includes(docLinkMode as DocLinkMode) ? docLinkMode : "api") as DocLinkMode },
+    docFile: {
+      enabled: docFileRaw.enabled !== false,
+      browserPath: str(docFileRaw.browserPath),
+      timeoutMs: Math.max(3000, Math.floor(num(docFileRaw.timeoutMs, 25_000))),
+    },
     policy: {
       sameBugPerDay: policyRaw.sameBugPerDay !== false,
       windowHours: Math.max(1, num(policyRaw.windowHours, 48)),

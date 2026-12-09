@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { eventEnabled, sendToChannel } from "./lib/notify/index.mjs";
 import { resolveRootCause, DEFAULT_ROOT_CAUSE } from "../src/rootcause.ts";
+import { sendDocFile } from "./lib/doc-file.mjs";
 
 /**
  * 通知分发（09 方案 N6/N8，A2 零引擎钩子）：
@@ -176,6 +177,16 @@ export default async function notifyDrain({ data, notify, log, workspace, rootCa
     }
     if (r.ok) {
       markSent.run(at, row.id);
+      // 附件（PDF）只对完成事件 + 企微渠道：手机上点开就能看，不依赖本机地址
+      if (event === "done" && row.channel === "wecom" && c.doc) {
+        try {
+          const label = `${c.bugId || c.t.id}_原因分析`;
+          const f = await sendDocFile({ notify, data, workspace, doc: c.doc, label, log: (m) => { log(`[notify-drain] ${c.t.id} ${m}`); } });
+          if (!f.ok && !f.skipped) log(`[notify-drain] ${c.t.id} PDF 附件失败：${f.error}`);
+        } catch (e) {
+          log(`[notify-drain] ${c.t.id} PDF 附件异常：${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
       return { ok: true, channel: row.channel, event };
     }
     markFailed.run(String(r.error ?? "").slice(0, 500), row.id);

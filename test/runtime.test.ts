@@ -93,6 +93,7 @@ function fakeCfg(root: string): ResolvedConfig {
       wecom: { keyFile: "", mention: [] },
       console: { enabled: false },
       docLink: { mode: "off" },
+      docFile: { enabled: false, browserPath: "", timeoutMs: 25_000 },
       policy: { sameBugPerDay: false, windowHours: 48, mergeCommitIntoDone: true, mergeWindowMinutes: 15 },
     },
     code: { mirrors: path.join(root, "mirrors"), repos: path.join(root, "repos.json") },
