@@ -181,9 +181,11 @@ notify:
   # markdown 渲染成网页）；vscode=vscode://file/… 用编辑器直开原文件；both=两个都给；off=纯路径
   docLink:
     mode: api
-  # 完成通知追加 PDF 附件（md 用本机 Edge/Chrome headless 打印；手机端可直接预览）
+  # 完成通知是否追加文档附件（手机端可直接看；pdf 用本机 Edge/Chrome 打印，md/html 直接发）
+  # 默认不发，需要时改成 enabled: true
   docFile:
-    enabled: true
+    enabled: false
+    format: pdf             # pdf | md | html（手机端预览能力：pdf 最稳）
     # browserPath: ""        # 空 = 自动找 Edge/Chrome（也可用环境变量 PIPEAGENT_BROWSER）
     timeoutMs: 25000
   policy:

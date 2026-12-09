@@ -223,6 +223,9 @@ export type NotifyEventConfig = { enabled: boolean; types: string[] };
 /** 通知里「文档：」怎么点开：api=本机 HTTP 查看器，vscode=vscode:// 协议，both=两个都给，off=纯路径 */
 export type DocLinkMode = "api" | "vscode" | "both" | "off";
 
+/** 完成通知附件的格式：pdf 手机可直接预览，md 原样，html 渲染好的网页 */
+export type DocFileFormat = "pdf" | "md" | "html";
+
 export type NotifyConfig = {
   enabled: boolean;
   /** 事件 → 是否推送 + 只推送哪些任务类型 */
@@ -232,8 +235,8 @@ export type NotifyConfig = {
   console: { enabled: boolean };
   /** 完成通知里「文档：」那一行的可点击方式 */
   docLink: { mode: DocLinkMode };
-  /** 完成通知是否追加「文档 PDF」附件（手机端可预览；依赖本机 Edge/Chrome） */
-  docFile: { enabled: boolean; browserPath: string; timeoutMs: number };
+  /** 完成通知是否追加「文档」附件（手机端可看；pdf 依赖本机 Edge/Chrome） */
+  docFile: { enabled: boolean; format: DocFileFormat; browserPath: string; timeoutMs: number };
   policy: {
     sameBugPerDay: boolean;
     windowHours: number;
@@ -518,7 +521,11 @@ function parseNotify(raw: unknown): NotifyConfig {
     console: { enabled: consoleRaw.enabled === true },
     docLink: { mode: (docLinkModes.includes(docLinkMode as DocLinkMode) ? docLinkMode : "api") as DocLinkMode },
     docFile: {
-      enabled: docFileRaw.enabled !== false,
+      // 默认关闭：群里只发文字通知，需要附件时显式 enabled: true
+      enabled: docFileRaw.enabled === true,
+      format: (["pdf", "md", "html"].includes(str(docFileRaw.format, "pdf").toLowerCase())
+        ? str(docFileRaw.format, "pdf").toLowerCase()
+        : "pdf") as DocFileFormat,
       browserPath: str(docFileRaw.browserPath),
       timeoutMs: Math.max(3000, Math.floor(num(docFileRaw.timeoutMs, 25_000))),
     },

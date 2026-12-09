@@ -46,9 +46,10 @@ test("sendDocFile：md → PDF → 企微文件，附件名带缺陷号", async 
 
   assert.equal(r.ok, true);
   assert.equal(calls.render?.relPath, doc);
-  assert.match(String(calls.render?.outPath).replace(/\\/g, "/"), /\/data\/pdf\/1152593_原因分析\.pdf$/);
+  assert.match(String(calls.render?.outPath).replace(/\\/g, "/"), /\/attachments\/1152593_原因分析\.pdf$/);
   assert.match(String(calls.render?.markdown), /一句话：超时。/, "喂给渲染器的是文档原文");
   assert.equal(calls.sent?.fileName, "1152593_原因分析.pdf");
+  assert.match(String(calls.render?.outPath).replace(/\\/g, "/"), /\/attachments\/1152593_原因分析\.pdf$/);
 });
 
 test("sendDocFile：PDF 失败不发文件；配置关掉直接跳过", async () => {
@@ -73,6 +74,32 @@ test("sendDocFile：PDF 失败不发文件；配置关掉直接跳过", async ()
   });
   assert.equal(skipped.skipped, true);
   assert.equal(sent, 0);
+});
+
+test("sendDocFile：format=md / html 直接落盘发送，不走浏览器", async () => {
+  const { data, workspace, doc } = setup();
+  const sent: Array<Record<string, unknown>> = [];
+  const deps = {
+    markdownToPdf: async () => { throw new Error("md/html 不该调用浏览器"); },
+    sendFile: async (input: Record<string, unknown>) => { sent.push(input); return { ok: true, error: "" }; },
+  };
+
+  const md = await sendDocFile({
+    notify: { docFile: { enabled: true, format: "md" } },
+    data, workspace, doc, label: "1152593_原因分析", deps,
+  });
+  assert.equal(md.ok, true);
+  assert.match(md.path, /1152593_原因分析\.md$/);
+  assert.match(String(sent[0]?.fileName), /\.md$/);
+  assert.match(fs.readFileSync(md.path, "utf8"), /一句话：超时。/, "md 是原样文档");
+
+  const html = await sendDocFile({
+    notify: { docFile: { enabled: true, format: "html" } },
+    data, workspace, doc, label: "1152593_原因分析", deps,
+  });
+  assert.equal(html.ok, true);
+  assert.match(html.path, /1152593_原因分析\.html$/);
+  assert.match(fs.readFileSync(html.path, "utf8"), /<html lang="zh-CN">/, "html 是渲染后的网页");
 });
 
 test("sendDocFile：文档读不到时返回错误而不是抛", async () => {

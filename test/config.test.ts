@@ -134,6 +134,8 @@ test("notify.docLink：默认 api，可改成 vscode / both / off", () => {
   const plain = path.join(root, "config.yaml");
   fs.writeFileSync(plain, fill(BASE), "utf8");
   assert.equal(loadConfig(plain).notify.docLink.mode, "api", "默认走本机 HTTP 查看器");
+  assert.equal(loadConfig(plain).notify.docFile.enabled, false, "附件默认关，群里只发文字通知");
+  assert.equal(loadConfig(plain).notify.docFile.format, "pdf");
 
   const tuned = path.join(root, "config2.yaml");
   fs.writeFileSync(tuned, fill(BASE + `
