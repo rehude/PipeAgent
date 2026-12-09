@@ -85,6 +85,8 @@ export type ProgramFn = (ctx: {
   notify: NotifyConfig;
   /** 通知里「根因」怎么取（解析 + 必要时压缩） */
   rootCause: RootCauseConfig;
+  /** 本机 API（文档查看器链接按它拼 host:port） */
+  api: { enabled: boolean; host: string; port: number };
   meta: { get: (key: string) => string; set: (key: string, value: string) => void };
   produce: (input: {
     type: string;

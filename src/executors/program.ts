@@ -66,6 +66,7 @@ export async function runProgram(ctx: ExecContext): Promise<ExecOutcome> {
     firstRun: cfg.firstRun,
     notify: cfg.notify,
     rootCause: cfg.rootCause,
+    api: { enabled: cfg.api.enabled, host: cfg.api.host, port: cfg.api.port },
     meta: { get: (k: string) => store.getMeta(k), set: (k: string, v: string) => store.setMeta(k, v) },
     produce,
     log: (msg: string) => log.info(`  ${task.id} ${msg}`),

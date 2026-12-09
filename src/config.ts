@@ -220,6 +220,9 @@ export type CronnConfig = {
 
 export type NotifyEventConfig = { enabled: boolean; types: string[] };
 
+/** 通知里「文档：」怎么点开：api=本机 HTTP 查看器，vscode=vscode:// 协议，both=两个都给，off=纯路径 */
+export type DocLinkMode = "api" | "vscode" | "both" | "off";
+
 export type NotifyConfig = {
   enabled: boolean;
   /** 事件 → 是否推送 + 只推送哪些任务类型 */
@@ -227,6 +230,8 @@ export type NotifyConfig = {
   channels: string[];
   wecom: { keyFile: string; mention: string[] };
   console: { enabled: boolean };
+  /** 完成通知里「文档：」那一行的可点击方式 */
+  docLink: { mode: DocLinkMode };
   policy: {
     sameBugPerDay: boolean;
     windowHours: number;
@@ -496,6 +501,9 @@ function parseNotify(raw: unknown): NotifyConfig {
   const wecom = isPlainObject(r.wecom) ? r.wecom : {};
   const consoleRaw = isPlainObject(r.console) ? r.console : {};
   const policyRaw = isPlainObject(r.policy) ? r.policy : {};
+  const docLinkRaw = isPlainObject(r.docLink) ? r.docLink : {};
+  const docLinkMode = str(docLinkRaw.mode, "api");
+  const docLinkModes: DocLinkMode[] = ["api", "vscode", "both", "off"];
   return {
     enabled: r.enabled !== false,
     events,
@@ -505,6 +513,7 @@ function parseNotify(raw: unknown): NotifyConfig {
       mention: Array.isArray(wecom.mention) ? wecom.mention.map(String) : [],
     },
     console: { enabled: consoleRaw.enabled === true },
+    docLink: { mode: (docLinkModes.includes(docLinkMode as DocLinkMode) ? docLinkMode : "api") as DocLinkMode },
     policy: {
       sameBugPerDay: policyRaw.sameBugPerDay !== false,
       windowHours: Math.max(1, num(policyRaw.windowHours, 48)),

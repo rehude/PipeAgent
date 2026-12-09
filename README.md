@@ -293,6 +293,7 @@ required:                        # doctor 校验
 - **成本**：每次执行（含重试、限流、崩溃）在 `task_runs` 落一行，记美元原值、当时汇率、人民币快照、输入/输出/推理 token、模型、根因；`show <id>` 能看逐次记录。
 - **通知**：`notify-drain` 定时扫「完成 / 失败但未通知」的任务，按 `events → policy → channels` 发送并写 `notifications`；先失败再终态各推一次，`sameBugPerDay` 控制同缺陷当天频率。密钥沿用 `%LOCALAPPDATA%/tapd-bug-bot/notify.json`，配置只写路径。`notify.events` 支持配置里新增的事件键（默认表铺底后合并，不会静默丢弃）；`remind` 在登记阶段就校验可达性，发不出去直接报错。
   - 完成通知里缺陷号是 TAPD 链接：`[缺陷 <id> · <标题前 28 字>](payload.url)`，点开就是浏览器里的缺陷页。
+  - 「文档：」也是链接：`[相对路径](http://127.0.0.1:8787/doc?p=<编码后的相对路径>)`。API 的 `/doc` 把 markdown 渲染成网页（表格 / 代码 / 链接都正常），**只允许本机回环访问、只读 workspace 内、后缀白名单**；`notify.docLink.mode` 可选 `api`（默认）/ `vscode` / `both` / `off`——`vscode://` 在企微会被拦，只留作本地排障用。
   - 「根因：」那句由 `src/rootcause.ts` 三级取：① 会话回复里的 `根因：…`；② 回读产物《原因分析文档.md》的 `## 根因` / `## 结论`；③ 超过 `rootCause.summarize.maxChars` 才调一次 chat/completions 压成一句（默认 `qwen-flash`，key 优先读 `%LOCALAPPDATA%/tapd-bug-bot/llm.json` 的 `{"key":"..."}`，否则读环境变量 `DASHSCOPE_API_KEY`）。压缩失败只记日志、保留原文，不影响送达；`enabled=false` 则完全不发请求。
 - **提交**：分析成功后 `followUps` 产一条 `commit` 任务，只提交该任务 `commitPaths` 内的产物；幂等（消息带 analyze 任务 id）、`serialTypes` 保证串行、只 commit 不 push；`commit-reconcile` 每 30 分钟补孤儿，首跑只建基线不回溯。
 

@@ -122,6 +122,32 @@ rootCause:
   assert.equal(cfg.rootCause.model, "my-flash");
   assert.equal(cfg.rootCause.maxChars, 60);
   assert.equal(cfg.rootCause.timeoutMs, 15_000, "未写的字段沿用默认");
+  assert.equal(cfg.rootCause.keyFile, def.rootCause.keyFile);
+});
+
+test("notify.docLink：默认 api，可改成 vscode / both / off", () => {
+  const root = tmpRoot();
+  const ws = path.join(root, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const fill = (s: string): string => s.replace("WS", ws.replace(/\\/g, "/")).replace("DATA", path.join(root, "data").replace(/\\/g, "/"));
+
+  const plain = path.join(root, "config.yaml");
+  fs.writeFileSync(plain, fill(BASE), "utf8");
+  assert.equal(loadConfig(plain).notify.docLink.mode, "api", "默认走本机 HTTP 查看器");
+
+  const tuned = path.join(root, "config2.yaml");
+  fs.writeFileSync(tuned, fill(BASE + `
+notify:
+  docLink: { mode: vscode }
+`), "utf8");
+  assert.equal(loadConfig(tuned).notify.docLink.mode, "vscode");
+
+  const bad = path.join(root, "config3.yaml");
+  fs.writeFileSync(bad, fill(BASE + `
+notify:
+  docLink: { mode: 乱写 }
+`), "utf8");
+  assert.equal(loadConfig(bad).notify.docLink.mode, "api", "非法值退回默认");
 });
 
 test("required 只接受 consume / produce <type>", () => {

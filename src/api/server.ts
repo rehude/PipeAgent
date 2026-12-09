@@ -14,6 +14,7 @@ import { parseTimeText } from "../time.ts";
 import { collectSeries, collectStats } from "../stats.ts";
 import { handleChatRequest } from "./chat.ts";
 import { startOpenCodeProxy } from "./oc-proxy.ts";
+import { DOC_MIME, docPage, resolveWorkspaceFile } from "./doc.ts";
 import { interruptBySavedServer } from "../runtime/opencode.ts";
 import { isConsumerFresh, isPidAlive, readConsumerInfo, runDoctor, serveInfoPath } from "../doctor.ts";
 
@@ -163,8 +164,7 @@ function resolveUiFile(pathname: string): string | null {
   return abs;
 }
 
-function sendStatic(res: http.ServerResponse, file: string, headers: Record<string, string> = {}): boolean {
-  let stat: fs.Stats;
+function sendStatic(res: http.ServerResponse, file: string, headers: Record<string, string> = {}): boolean {  let stat: fs.Stats;
   try {
     stat = fs.statSync(file);
   } catch {
@@ -180,6 +180,35 @@ function sendStatic(res: http.ServerResponse, file: string, headers: Record<stri
   });
   fs.createReadStream(file).on("error", () => res.end()).pipe(res);
   return true;
+}
+
+/** 只认本机回环：/doc 不做 token 校验，靠这条兜住（避免 api.host=0.0.0.0 时把文件暴露到局域网） */
+function isLoopback(req: http.IncomingMessage): boolean {
+  const ip = req.socket.remoteAddress ?? "";
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
+/** 打开 workspace 内的文档：md 渲染成 HTML，图片/文本直接流出去 */
+function sendDoc(res: http.ServerResponse, file: string, rel: string): void {
+  const ext = path.extname(file).toLowerCase();
+  const mime = DOC_MIME[ext] ?? "application/octet-stream";
+  try {
+    if (ext === ".md" || ext === ".markdown") {
+      const body = docPage(rel, fs.readFileSync(file, "utf8"));
+      res.writeHead(200, { "content-type": mime, "cache-control": "no-cache" });
+      res.end(body);
+      return;
+    }
+    const stat = fs.statSync(file);
+    res.writeHead(200, {
+      "content-type": mime,
+      "content-length": String(stat.size),
+      "cache-control": "no-cache",
+    });
+    fs.createReadStream(file).on("error", () => res.end()).pipe(res);
+  } catch (e) {
+    fail(res, 500, "read_failed", e instanceof Error ? e.message : String(e));
+  }
 }
 
 
@@ -262,6 +291,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, ctx: 
       fail(res, 404, "not_found", `静态文件不存在：${p}`);
       return;
     }
+  }
+
+  // 只读文档查看器：企微通知里的「文档：」链到这里（本机回环免 token）
+  // 例：GET /doc?p=docs/客户bug/1152593_xxx/原因分析文档.md
+  if (method === "GET" && p === "/doc") {
+    if (!isLoopback(req)) {
+      fail(res, 403, "forbidden", "文档查看只允许本机访问");
+      return;
+    }
+    const rel = url.searchParams.get("p") ?? "";
+    const file = resolveWorkspaceFile(ctx.cfg.workspace, rel);
+    if (!file) {
+      fail(res, 404, "not_found", `文档不存在，或不在 workspace 内 / 后缀不允许：${rel}`);
+      return;
+    }
+    sendDoc(res, file, rel.replace(/\\/g, "/"));
+    return;
   }
 
   if (!authorized(req, ctx)) {

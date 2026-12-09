@@ -318,3 +318,32 @@ test("API：POST /run 直跑，202 后任务完成", async () => {
     assert.equal(status, "done", "spawn 的一次性 worker 应把任务跑完");
   });
 });
+
+test("API /doc：本机免 token 打开 workspace 内的 md（渲染成网页），越界/越权拒绝", async () => {
+  await withApi(async ({ base, cfg, token }) => {
+    const rel = "docs/客户bug/1152593_x/原因分析文档.md";
+    fs.mkdirSync(path.dirname(path.join(cfg.workspace, rel)), { recursive: true });
+    fs.writeFileSync(path.join(cfg.workspace, rel), "# 标题\n\n根因：超时。\n", "utf8");
+
+    const ok = await fetch(`${base}/doc?p=${encodeURI(rel)}`);
+    assert.equal(ok.status, 200);
+    assert.match(ok.headers.get("content-type") ?? "", /text\/html/);
+    const html = await ok.text();
+    assert.match(html, /<h1>标题<\/h1>/);
+    assert.match(html, /1152593_x\/原因分析文档\.md/, "页面带路径，确认看的是哪份");
+
+    const missing = await fetch(`${base}/doc?p=${encodeURI("docs/不存在.md")}`);
+    assert.equal(missing.status, 404);
+
+    const traversal = await fetch(`${base}/doc?p=${encodeURI("../../etc/passwd")}`);
+    assert.equal(traversal.status, 404);
+
+    const badExt = await fetch(`${base}/doc?p=${encodeURI("config.yaml")}`);
+    assert.equal(badExt.status, 404);
+
+    // 接口本身仍然鉴权（/doc 是唯一免 token 的读取口，且限定 workspace）
+    const health = await fetch(`${base}/health`);
+    assert.equal(health.status, 401);
+    void token;
+  });
+});

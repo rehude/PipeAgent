@@ -27,7 +27,7 @@ function eventFor(task) {
   return "";
 }
 
-export default async function notifyDrain({ data, notify, log, workspace, rootCause: rootCauseOpts }) {
+export default async function notifyDrain({ data, notify, log, workspace, rootCause: rootCauseOpts, api }) {
   const db = new DatabaseSync(path.join(data, "pipeagent.db"));
   const now = new Date();
   const at = stamp(now);
@@ -101,6 +101,32 @@ export default async function notifyDrain({ data, notify, log, workspace, rootCa
     });
   };
 
+  /** 链接里不能出现空格、括号、井号，否则会把 markdown 链接截断 */
+  const urlSafe = (url) => String(url).replace(/[()\s#]/g, (ch) => encodeURIComponent(ch));
+
+  /**
+   * 「文档：」这一行按 notify.docLink.mode 生成可点击入口：
+   *  - api   ：http://127.0.0.1:8787/doc?p=<相对路径>，浏览器打开（markdown 已渲染成网页）
+   *  - vscode：vscode://file/<绝对路径>，直接用编辑器打开原文件
+   *  - both  ：两个都给（不同机器/客户端能用的不一样，先都试出来再定）
+   *  - off   ：只写相对路径
+   * 服务没开或配置不全时自动退回纯路径，绝不因为「拼不出链接」丢文档行。
+   */
+  const docLine = (c) => {
+    if (!c.doc) return "文档：（无文档产物）";
+    const mode = notify.docLink?.mode ?? "api";
+    const parts = [];
+    if ((mode === "api" || mode === "both") && api?.enabled) {
+      const host = !api.host || api.host === "0.0.0.0" ? "127.0.0.1" : api.host;
+      parts.push(`[${c.doc}](${urlSafe(`http://${host}:${api.port}/doc?p=${encodeURI(c.doc)}`)})`);
+    }
+    if ((mode === "vscode" || mode === "both") && workspace) {
+      const abs = path.resolve(workspace, c.doc).replace(/\\/g, "/");
+      parts.push(`[用 VSCode 打开](${urlSafe(`vscode://file/${encodeURI(abs)}`)})`);
+    }
+    return parts.length > 0 ? `文档：${parts.join(" · ")}` : `文档：${c.doc}`;
+  };
+
   const build = async (event, c) => {
     const bug = bugLine(c);
     if (event === "done") {
@@ -113,7 +139,7 @@ export default async function notifyDrain({ data, notify, log, workspace, rootCa
         markdown: [
           bug,
           `根因：${rootCause}`,
-          `文档：${c.doc || "（无文档产物）"}`,
+          docLine(c),
           `花费：${fmtUsd(c.total.usd)} / ${fmtCny(c.total.cny)}（累计 ${c.total.n} 次）`,
           `任务：${c.t.id}（open ${c.t.id} 可开会话）`,
         ].filter(Boolean).join("\n"),

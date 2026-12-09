@@ -177,6 +177,10 @@ notify:
     mention: []
   console:
     enabled: false               # 真渠道没配好时，用它验证策略与文案
+  # 完成通知里「文档：」怎么点开：api=本机 HTTP 查看器（http://127.0.0.1:8787/doc?p=…，
+  # markdown 渲染成网页）；vscode=vscode://file/… 用编辑器直开原文件；both=两个都给；off=纯路径
+  docLink:
+    mode: api
   policy:
     sameBugPerDay: true
     windowHours: 48
